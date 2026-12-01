@@ -1,0 +1,6 @@
+{
+  "name": "Messenger Pro",
+  "description": "Production communication platform with phone-number authentication, real-time encrypted messaging, voice and video calling, communities, productivity tools, AI assistance, and 1,000-feature governance.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

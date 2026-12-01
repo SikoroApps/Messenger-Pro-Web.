@@ -1,0 +1,459 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import {
+  validatePhoneNumber,
+  formatPhoneDisplay,
+  maskPhoneDisplay,
+  validateUsername,
+  normalizePhoneE164,
+  validatePasswordStrength,
+  hashContactPhoneClient,
+  extractNormalizedPhonesFromText,
+} from './phone';
+import {
+  parseMessageFormatting,
+  extractHashtags,
+  extractUrls,
+  isSuspiciousUrl,
+  computeSafetyNumber,
+  calculateSecurityScore,
+  encryptE2eeMessage,
+  decryptE2eeMessage,
+  classifyCallQuality,
+  generateCalendarIcs,
+  formatRegistryCsv,
+} from './crypto';
+import { FEATURE_REGISTRY, PHASE_SUMMARIES } from './featureRegistry';
+import dgram from 'node:dgram';
+import { hashContactPhoneServer, hashPassword, verifyPassword, generateTotpSecret, generateTotpCode, verifyTotpCode } from '../../server/auth';
+import {
+  buildIceConfiguration,
+  buildTurnAllocateProbePacket,
+  getSanitizedIceStatus,
+  parseTurnEndpoint,
+  parseValidTurnUrls,
+  probeTurnRelay,
+} from '../../server/ice';
+import { detectDangerousPayload, scanAttachmentBuffer } from '../../server/scanner';
+import {
+  bufferToBase64Url,
+  generateWebAuthnChallenge,
+  verifyWebAuthnAssertion,
+  verifyWebAuthnRegistrationClientData,
+} from '../../server/webauthn';
+import { isSupabaseConfigured, probeSupabaseHealth } from '../../server/supabase';
+
+test('Phone validation accepts valid US and UK numbers and rejects invalid formats', () => {
+  const us = validatePhoneNumber('+1', '(415) 555-0101');
+  assert.equal(us.valid, true);
+  assert.equal(us.e164, '+14155550101');
+
+  const uk = validatePhoneNumber('+44', '07700 900103');
+  assert.equal(uk.valid, true);
+  assert.equal(uk.e164, '+447700900103');
+
+  const bad = validatePhoneNumber('+1', '12345');
+  assert.equal(bad.valid, false);
+  assert.ok(bad.error);
+});
+
+test('Phone formatting and masking produce expected E.164 display strings', () => {
+  assert.equal(normalizePhoneE164('+1', '415-555-0101'), '+14155550101');
+  assert.equal(formatPhoneDisplay('+14155550101'), '+1 (415) 555-0101');
+  assert.equal(maskPhoneDisplay('+14155550101'), '+141 •••• 0101');
+});
+
+test('Username validation enforces length and allowed characters', () => {
+  assert.deepEqual(validateUsername('@Elena_Vance'), { valid: true, normalized: 'elena_vance' });
+  assert.equal(validateUsername('ab').valid, false);
+  assert.equal(validateUsername('bad name!').valid, false);
+});
+
+test('Password strength and scrypt hashing enforce strong passwords and timing-safe verification', () => {
+  assert.equal(validatePasswordStrength('short').valid, false);
+  assert.equal(validatePasswordStrength('onlylower1').valid, false);
+  assert.equal(validatePasswordStrength('StrongPass#2026').valid, true);
+
+  const stored = hashPassword('StrongPass#2026');
+  assert.notEqual(stored, 'StrongPass#2026');
+  assert.ok(stored.includes(':'));
+  assert.equal(verifyPassword('StrongPass#2026', stored), true);
+  assert.equal(verifyPassword('WrongPass#2026', stored), false);
+});
+
+test('Contact phone extraction and client/server SHA-256 hashing match deterministically', async () => {
+  const extracted = extractNormalizedPhonesFromText('TEL;TYPE=CELL:+1 (415) 555-0101\n07700 900103', '+44');
+  assert.deepEqual(extracted, ['+14155550101', '+447700900103']);
+
+  const clientHash = await hashContactPhoneClient('+14155550101');
+  const serverHash = hashContactPhoneServer('+14155550101');
+  assert.equal(clientHash, serverHash);
+  assert.equal(clientHash.length, 64);
+});
+
+test('RFC-6238 TOTP secret generation and verification succeed cleanly', () => {
+  const secret = generateTotpSecret();
+  const code = generateTotpCode(secret);
+  assert.equal(code.length, 6);
+  assert.equal(verifyTotpCode(secret, code), true);
+  assert.equal(verifyTotpCode(secret, '000000'), false);
+});
+
+test('Message formatting parser splits bold, italic, code, links, mentions, and hashtags', () => {
+  const segments = parseMessageFormatting('Hello **@elena_vance** check `status` at https://example.com #launch');
+  assert.ok(segments.some((s) => s.type === 'bold' && s.value === '@elena_vance'));
+  assert.ok(segments.some((s) => s.type === 'code' && s.value === 'status'));
+  assert.ok(segments.some((s) => s.type === 'link' && s.value === 'https://example.com'));
+  assert.ok(segments.some((s) => s.type === 'hashtag' && s.value === '#launch'));
+  assert.deepEqual(extractHashtags('Update #Launch #Security #launch'), ['#launch', '#security']);
+  assert.deepEqual(extractUrls('See https://a.test and http://b.test'), ['https://a.test', 'http://b.test']);
+});
+
+test('URL safety check flags direct IP and non-http protocols', () => {
+  assert.equal(isSuspiciousUrl('https://messenger.example.com').suspicious, false);
+  assert.equal(isSuspiciousUrl('http://192.168.1.50/login').suspicious, true);
+  assert.equal(isSuspiciousUrl('javascript:alert(1)').suspicious, true);
+});
+
+test('Safety number derivation is symmetric between two public keys', () => {
+  const ab = computeSafetyNumber('pub_alpha_123', 'pub_beta_456');
+  const ba = computeSafetyNumber('pub_beta_456', 'pub_alpha_123');
+  assert.equal(ab, ba);
+  assert.equal(ab.split(' ').length, 6);
+});
+
+test('Security score calculates bounded score and actionable recommendations', () => {
+  const weak = calculateSecurityScore({
+    totpEnabled: false,
+    appLockEnabled: false,
+    trustedDevicesCount: 1,
+    privacyStrictness: 'everyone',
+    e2eeVerified: false,
+  });
+  assert.equal(weak.tier, 'Needs Attention');
+  assert.ok(weak.recommendations.length >= 3);
+
+  const strong = calculateSecurityScore({
+    totpEnabled: true,
+    appLockEnabled: true,
+    trustedDevicesCount: 2,
+    privacyStrictness: 'contacts',
+    e2eeVerified: true,
+  });
+  assert.equal(strong.score, 100);
+  assert.equal(strong.tier, 'Strong');
+});
+
+test('E2EE AES-GCM envelope encrypts and decrypts cleanly for the same key pair and rejects mismatched keys', async () => {
+  const plaintext = 'Top secret architecture review at 14:00 UTC';
+  const envelope = await encryptE2eeMessage(plaintext, 'pub-alpha-1', 'pub-beta-2');
+  assert.ok(envelope.startsWith('[E2EE:AES-GCM:v1]'));
+  assert.equal(envelope.includes(plaintext), false);
+
+  const decrypted = await decryptE2eeMessage(envelope, 'pub-beta-2', 'pub-alpha-1');
+  assert.equal(decrypted, plaintext);
+
+  await assert.rejects(() => decryptE2eeMessage(envelope, 'pub-alpha-1', 'pub-gamma-3'));
+  assert.equal(await decryptE2eeMessage('plain message', 'pub-alpha-1', 'pub-beta-2'), 'plain message');
+});
+
+test('Call quality classification, ICS calendar export, and registry CSV export behave accurately', () => {
+  assert.deepEqual(classifyCallQuality(45, 0.2), { grade: 'Excellent', bars: 4 });
+  assert.deepEqual(classifyCallQuality(140, 1.5), { grade: 'Good', bars: 3 });
+  assert.deepEqual(classifyCallQuality(250, 4.5), { grade: 'Fair', bars: 2 });
+  assert.deepEqual(classifyCallQuality(500, 9.2), { grade: 'Poor', bars: 1 });
+
+  const ics = generateCalendarIcs({
+    id: 'evt-1',
+    title: 'Security Audit, Q4',
+    description: 'Line 1\nLine 2',
+    meeting_link: 'https://messenger.pro/?call=room-1',
+    starts_at: '2026-12-01T15:00:00.000Z',
+  });
+  assert.ok(ics.includes('BEGIN:VCALENDAR'));
+  assert.ok(ics.includes('BEGIN:VEVENT'));
+  assert.ok(ics.includes('SUMMARY:Security Audit\\, Q4'));
+  assert.ok(ics.includes('DTSTART:20261201T150000Z'));
+  assert.ok(ics.includes('URL:https://messenger.pro/?call=room-1'));
+  assert.ok(ics.includes('END:VCALENDAR'));
+
+  const csv = formatRegistryCsv(FEATURE_REGISTRY.slice(0, 3));
+  const lines = csv.trim().split('\n');
+  assert.equal(lines.length, 4);
+  assert.ok(lines[0].startsWith('ID,Phase,Phase Name,Title,Status'));
+  assert.ok(lines[1].includes('MP-0001'));
+});
+
+test('Feature registry contains exactly 1,000 unique IDs MP-0001 through MP-1000 across 10 phases', () => {
+  assert.equal(FEATURE_REGISTRY.length, 1000);
+  assert.equal(PHASE_SUMMARIES.length, 10);
+  for (const phase of PHASE_SUMMARIES) {
+    assert.equal(phase.count, 100);
+  }
+  const ids = new Set(FEATURE_REGISTRY.map((f) => f.id));
+  assert.equal(ids.size, 1000);
+  assert.equal(FEATURE_REGISTRY[0].id, 'MP-0001');
+  assert.equal(FEATURE_REGISTRY[999].id, 'MP-1000');
+});
+
+test('WebRTC ICE config falls back to STUN when TURN credentials are missing, partial, placeholder, or invalid', () => {
+  const empty = buildIceConfiguration({});
+  assert.equal(empty.turnConfigured, false);
+  assert.equal(empty.mode, 'stun-only');
+  assert.equal(empty.iceServers.length, 1);
+  assert.ok(Array.isArray(empty.iceServers[0].urls));
+
+  // Partial config (URL without username/credential) must NOT enable TURN
+  const missingCreds = buildIceConfiguration({ TURN_SERVER_URL: 'turn:relay.example.com:3478' });
+  assert.equal(missingCreds.turnConfigured, false);
+  assert.equal(missingCreds.mode, 'stun-only');
+  assert.equal(missingCreds.iceServers.length, 1);
+
+  // Placeholder values must be rejected safely
+  const placeholder = buildIceConfiguration({
+    TURN_SERVER_URL: 'turn:relay.example.com:3478',
+    TURN_USERNAME: 'MY_TURN_USERNAME',
+    TURN_CREDENTIAL: 'MY_TURN_CREDENTIAL',
+  });
+  assert.equal(placeholder.turnConfigured, false);
+  assert.equal(placeholder.mode, 'stun-only');
+
+  // Invalid URI schemes or embedded credentials must be rejected
+  assert.deepEqual(parseValidTurnUrls('https://not-turn.example.com'), []);
+  assert.deepEqual(parseValidTurnUrls('turn:user:pass@relay.example.com:3478'), []);
+  assert.deepEqual(parseValidTurnUrls('turn:relay.example.com:99999'), []);
+});
+
+test('WebRTC ICE config automatically enables TURN relay when valid URL and credentials are configured', () => {
+  const env = {
+    TURN_SERVER_URL: 'turn:relay.example.com:3478?transport=udp, turns:relay.example.com:5349?transport=tcp',
+    TURN_USERNAME: 'ephemeral-user-01',
+    TURN_CREDENTIAL: 's3cr3t-hmac-token',
+  };
+  const cfg = buildIceConfiguration(env);
+  assert.equal(cfg.turnConfigured, true);
+  assert.equal(cfg.mode, 'stun+turn');
+  assert.equal(cfg.iceServers.length, 2);
+  assert.deepEqual(cfg.iceServers[1], {
+    urls: ['turn:relay.example.com:3478?transport=udp', 'turns:relay.example.com:5349?transport=tcp'],
+    username: 'ephemeral-user-01',
+    credential: 's3cr3t-hmac-token',
+  });
+
+  // Sanitized status must never leak credentials or URLs
+  const status = getSanitizedIceStatus(env);
+  assert.deepEqual(status, { turnConfigured: true, mode: 'stun+turn' });
+  assert.equal(JSON.stringify(status).includes('s3cr3t-hmac-token'), false);
+  assert.equal(JSON.stringify(status).includes('relay.example.com'), false);
+});
+
+test('Attachment scanner blocks PE, ELF, Mach-O executables, SVG/HTML XSS payloads, and quarantined SHA-256 hashes', async () => {
+  const mz = Buffer.from([0x4d, 0x5a, 0x90, 0x00]);
+  assert.ok(detectDangerousPayload(mz, 'image/png', 'photo.png'));
+
+  const elf = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02]);
+  assert.ok(detectDangerousPayload(elf, 'application/octet-stream', 'payload.bin'));
+
+  const macho = Buffer.from([0xca, 0xfe, 0xba, 0xbe, 0x00]);
+  assert.ok(detectDangerousPayload(macho, 'application/octet-stream', 'universal'));
+
+  const xssSvg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><script>fetch("/steal")</script></svg>', 'utf8');
+  assert.ok(detectDangerousPayload(xssSvg, 'image/svg+xml', 'avatar.svg'));
+
+  const cleanPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  assert.equal(detectDangerousPayload(cleanPng, 'image/png', 'safe.png'), null);
+
+  const quarantined = await scanAttachmentBuffer({
+    buffer: cleanPng,
+    mimeType: 'image/png',
+    filename: 'safe.png',
+    sha256: 'deadbeef'.repeat(8),
+    isQuarantinedHash: (h) => (h.startsWith('deadbeef') ? 'known-malware-sample' : null),
+  });
+  assert.equal(quarantined.clean, false);
+  assert.equal(quarantined.engine, 'quarantine_hash_index');
+
+  const cleanScan = await scanAttachmentBuffer({
+    buffer: cleanPng,
+    mimeType: 'image/png',
+    filename: 'safe.png',
+    sha256: '01234567'.repeat(8),
+    isQuarantinedHash: () => null,
+  });
+  assert.equal(cleanScan.clean, true);
+});
+
+test('WebAuthn FIDO2 registration and ES256 assertion verification validate real signatures and block tampering/cloning', () => {
+  const challenge = generateWebAuthnChallenge();
+  assert.ok(challenge.length >= 32);
+
+  const regClientData = bufferToBase64Url(Buffer.from(JSON.stringify({ type: 'webauthn.create', challenge, origin: 'http://localhost:3000' })));
+  assert.equal(verifyWebAuthnRegistrationClientData({ expectedChallenge: challenge, clientDataJsonB64u: regClientData }).ok, true);
+  assert.equal(
+    verifyWebAuthnRegistrationClientData({ expectedChallenge: 'wrong-challenge', clientDataJsonB64u: regClientData }).ok,
+    false
+  );
+
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const spkiB64 = (publicKey.export({ format: 'der', type: 'spki' }) as Buffer).toString('base64');
+
+  const authChallenge = generateWebAuthnChallenge();
+  const clientDataRaw = Buffer.from(JSON.stringify({ type: 'webauthn.get', challenge: authChallenge, origin: 'http://localhost:3000' }));
+  const clientDataJsonB64u = bufferToBase64Url(clientDataRaw);
+
+  const buildAuthData = (flagsByte: number, counter: number) => {
+    const rpIdHash = crypto.createHash('sha256').update('localhost').digest();
+    const buf = Buffer.alloc(37);
+    rpIdHash.copy(buf, 0);
+    buf[32] = flagsByte;
+    buf.writeUInt32BE(counter, 33);
+    return buf;
+  };
+
+  const signAssertion = (authData: Buffer, cDataRaw: Buffer) => {
+    const clientDataHash = crypto.createHash('sha256').update(cDataRaw).digest();
+    const signedPayload = Buffer.concat([authData, clientDataHash]);
+    return bufferToBase64Url(crypto.sign('sha256', signedPayload, privateKey));
+  };
+
+  const validAuthData = buildAuthData(0x01, 5);
+  const validSig = signAssertion(validAuthData, clientDataRaw);
+
+  const okRes = verifyWebAuthnAssertion({
+    expectedChallenge: authChallenge,
+    clientDataJsonB64u,
+    authenticatorDataB64u: bufferToBase64Url(validAuthData),
+    signatureB64u: validSig,
+    publicKeySpkiB64: spkiB64,
+    previousSignCount: 2,
+  });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.newSignCount, 5);
+
+  // Reject cloned / non-incrementing counter
+  const cloneRes = verifyWebAuthnAssertion({
+    expectedChallenge: authChallenge,
+    clientDataJsonB64u,
+    authenticatorDataB64u: bufferToBase64Url(validAuthData),
+    signatureB64u: validSig,
+    publicKeySpkiB64: spkiB64,
+    previousSignCount: 5,
+  });
+  assert.equal(cloneRes.ok, false);
+
+  // Reject missing User Presence flag
+  const noUpData = buildAuthData(0x00, 6);
+  const noUpSig = signAssertion(noUpData, clientDataRaw);
+  const noUpRes = verifyWebAuthnAssertion({
+    expectedChallenge: authChallenge,
+    clientDataJsonB64u,
+    authenticatorDataB64u: bufferToBase64Url(noUpData),
+    signatureB64u: noUpSig,
+    publicKeySpkiB64: spkiB64,
+    previousSignCount: 2,
+  });
+  assert.equal(noUpRes.ok, false);
+
+  // Reject tampered signature
+  const badSigRes = verifyWebAuthnAssertion({
+    expectedChallenge: authChallenge,
+    clientDataJsonB64u,
+    authenticatorDataB64u: bufferToBase64Url(buildAuthData(0x01, 7)),
+    signatureB64u: validSig,
+    publicKeySpkiB64: spkiB64,
+    previousSignCount: 2,
+  });
+  assert.equal(badSigRes.ok, false);
+});
+
+test('Supabase config detection and unconfigured health probe fail cleanly without leaking secrets', async () => {
+  assert.equal(isSupabaseConfigured({}), false);
+  assert.equal(isSupabaseConfigured({ SUPABASE_URL: 'https://demo.supabase.co', SUPABASE_ANON_KEY: 'anon' }), true);
+
+  const unconfigured = await probeSupabaseHealth({});
+  assert.equal(unconfigured.configured, false);
+  assert.equal(unconfigured.reachable, false);
+  assert.equal(unconfigured.authHealthy, false);
+  assert.ok(unconfigured.error);
+});
+
+test('TURN URI parser, RFC-5766 Allocate probe packet, and live UDP TURN handshake probe succeed without leaking credentials', async () => {
+  assert.deepEqual(parseTurnEndpoint('turn:relay.example.com:3478?transport=udp'), {
+    scheme: 'turn',
+    host: 'relay.example.com',
+    port: 3478,
+    transport: 'udp',
+  });
+  assert.deepEqual(parseTurnEndpoint('turns:relay.example.com'), {
+    scheme: 'turns',
+    host: 'relay.example.com',
+    port: 5349,
+    transport: 'tls',
+  });
+
+  const { packet, txId } = buildTurnAllocateProbePacket();
+  assert.equal(packet.length, 28);
+  assert.equal(packet.readUInt16BE(0), 0x0003);
+  assert.equal(packet.readUInt32BE(4), 0x2112a442);
+  assert.equal(packet.subarray(8, 20).equals(txId), true);
+
+  const emptyProbe = await probeTurnRelay({});
+  assert.equal(emptyProbe.configured, false);
+  assert.equal(emptyProbe.turnResponding, false);
+
+  // Spin up local UDP responder mimicking RFC 5766 401 Allocate Challenge -> 0x0103 Allocate Success
+  const udpServer = dgram.createSocket('udp4');
+  await new Promise<void>((resolve) => udpServer.bind(0, '127.0.0.1', resolve));
+  const addr = udpServer.address();
+
+  udpServer.on('message', (msg, rinfo) => {
+    const hasIntegrity = msg.length > 48; // Step-2 packet includes USERNAME, REALM, NONCE, MESSAGE-INTEGRITY
+    if (!hasIntegrity) {
+      const realm = Buffer.from('messengerpro.local', 'utf8');
+      const nonce = Buffer.from('nonce123', 'utf8');
+      const pad4 = (len: number) => len + ((4 - (len % 4)) % 4);
+      const rAttr = Buffer.alloc(4 + pad4(realm.length));
+      rAttr.writeUInt16BE(0x0014, 0);
+      rAttr.writeUInt16BE(realm.length, 2);
+      realm.copy(rAttr, 4);
+      const nAttr = Buffer.alloc(4 + pad4(nonce.length));
+      nAttr.writeUInt16BE(0x0015, 0);
+      nAttr.writeUInt16BE(nonce.length, 2);
+      nonce.copy(nAttr, 4);
+
+      const header = Buffer.alloc(20);
+      header.writeUInt16BE(0x0113, 0); // Allocate Error Response (401 Challenge)
+      header.writeUInt16BE(rAttr.length + nAttr.length, 2);
+      header.writeUInt32BE(0x2112a442, 4);
+      msg.subarray(8, 20).copy(header, 8);
+      udpServer.send(Buffer.concat([header, rAttr, nAttr]), rinfo.port, rinfo.address);
+    } else {
+      const resp = Buffer.alloc(20);
+      resp.writeUInt16BE(0x0103, 0); // Allocate Success Response
+      resp.writeUInt16BE(0, 2);
+      resp.writeUInt32BE(0x2112a442, 4);
+      msg.subarray(8, 20).copy(resp, 8);
+      udpServer.send(resp, rinfo.port, rinfo.address);
+    }
+  });
+
+  try {
+    const probe = await probeTurnRelay({
+      TURN_SERVER_URL: `turn:127.0.0.1:${addr.port}?transport=udp`,
+      TURN_USERNAME: 'probe-user',
+      TURN_CREDENTIAL: 'probe-secret-never-leaked',
+    });
+    assert.equal(probe.configured, true);
+    assert.equal(probe.reachable, true);
+    assert.equal(probe.turnResponding, true);
+    assert.equal(probe.authenticated, true);
+    assert.equal(probe.endpoints[0].responseCode, '0x0103');
+    assert.equal(JSON.stringify(probe).includes('probe-secret-never-leaked'), false);
+    assert.equal(JSON.stringify(probe).includes('probe-user'), false);
+  } finally {
+    udpServer.close();
+  }
+});
+
+
