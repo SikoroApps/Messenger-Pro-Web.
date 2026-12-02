@@ -42,7 +42,14 @@ import {
   verifyWebAuthnAssertion,
   verifyWebAuthnRegistrationClientData,
 } from '../../server/webauthn';
-import { isSupabaseConfigured, probeSupabaseHealth } from '../../server/supabase';
+import {
+  activateSupabaseAccount,
+  checkSupabaseIdentityConflict,
+  isSupabaseConfigured,
+  isSupabaseUsernameTaken,
+  probeSupabaseHealth,
+  registerPendingSupabaseAccount,
+} from '../../server/supabase';
 
 test('Phone validation accepts valid US and UK numbers and rejects invalid formats', () => {
   const us = validatePhoneNumber('+1', '(415) 555-0101');
@@ -367,15 +374,37 @@ test('WebAuthn FIDO2 registration and ES256 assertion verification validate real
   assert.equal(badSigRes.ok, false);
 });
 
-test('Supabase config detection and unconfigured health probe fail cleanly without leaking secrets', async () => {
+test('Supabase config detection, identity conflict checks, and unconfigured health probe fail cleanly without leaking secrets', async () => {
   assert.equal(isSupabaseConfigured({}), false);
   assert.equal(isSupabaseConfigured({ SUPABASE_URL: 'https://demo.supabase.co', SUPABASE_ANON_KEY: 'anon' }), true);
 
   const unconfigured = await probeSupabaseHealth({});
   assert.equal(unconfigured.configured, false);
+  assert.equal(unconfigured.serviceRoleConfigured, false);
   assert.equal(unconfigured.reachable, false);
   assert.equal(unconfigured.authHealthy, false);
+  assert.equal(unconfigured.authAdminReady, false);
+  assert.equal(unconfigured.profilesTableReady, false);
+  assert.equal(unconfigured.rlsStatus.enforcedForAnon, false);
   assert.ok(unconfigured.error);
+
+  const conflict = await checkSupabaseIdentityConflict('+14155550199', 'test_user', null, {});
+  assert.deepEqual(conflict, { configured: false, phoneConflict: false, usernameConflict: false });
+
+  const usernameCheck = await isSupabaseUsernameTaken('elena_vance', null, {});
+  assert.deepEqual(usernameCheck, { checked: false, taken: false });
+
+  const reg = await registerPendingSupabaseAccount(
+    { localUserId: 'usr_1', phoneE164: '+14155550199', username: 'test_user', displayName: 'Test User', password: 'StrongPassword!123' },
+    {}
+  );
+  assert.equal(reg.synced, false);
+
+  const act = await activateSupabaseAccount(
+    { supabaseUserId: 'uuid-1', phoneE164: '+14155550199', username: 'test_user', displayName: 'Test User' },
+    {}
+  );
+  assert.equal(act.synced, false);
 });
 
 test('TURN URI parser, RFC-5766 Allocate probe packet, and live UDP TURN handshake probe succeed without leaking credentials', async () => {

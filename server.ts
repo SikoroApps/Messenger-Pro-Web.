@@ -10,7 +10,18 @@ import { db, initSchema, seedIfEmpty, newId, UPLOAD_DIR } from './server/db';
 import { buildIceConfiguration, getSanitizedIceStatus, probeTurnRelay } from './server/ice';
 import { scanAttachmentBuffer } from './server/scanner';
 import { generateWebAuthnChallenge, verifyWebAuthnAssertion, verifyWebAuthnRegistrationClientData } from './server/webauthn';
-import { isSupabaseConfigured, probeSupabaseHealth } from './server/supabase';
+import {
+  activateSupabaseAccount,
+  checkSupabaseIdentityConflict,
+  deleteSupabaseAccount,
+  isSupabaseConfigured,
+  isSupabaseUsernameTaken,
+  probeSupabaseHealth,
+  registerPendingSupabaseAccount,
+  syncSupabasePasswordReset,
+  syncSupabaseProfileUpdate,
+  verifySupabasePasswordAuth,
+} from './server/supabase';
 import {
   AuthedRequest,
   generateTotpSecret,
@@ -342,7 +353,7 @@ function issueSessionAndTokens(
 const VERIFICATION_LIMITATION_NOTICE =
   'Internet-only mode: no traditional SMS, carrier lookup, or paid OTP gateway is used. Authenticator (TOTP) + recovery codes cryptographically bind your device without telecom fees, while carrier SIM ownership is not independently verified without a paid gateway.';
 
-app.post('/api/auth/register', (req, res) => {
+app.post('/api/auth/register', async (req, res) => {
   const ip = req.ip || '127.0.0.1';
   if (isRateLimited(registerIpBuckets, ip, 12, 10 * 60_000)) {
     res.status(429).json({ error: 'Too many registration attempts from this network. Try again in 10 minutes.' });
@@ -375,11 +386,14 @@ app.post('/api/auth/register', (req, res) => {
   }
 
   const cleanDisplay = String(displayName).trim().slice(0, 64) || `@${userCheck.normalized}`;
+  const cleanBio = String(bio).trim().slice(0, 240);
   const phoneE164 = phoneCheck.e164;
   const now = new Date().toISOString();
 
   const existingByPhone = db.prepare('SELECT * FROM users WHERE phone_e164 = ?').get(phoneE164) as Record<string, unknown> | undefined;
-  const existingByUsername = db.prepare('SELECT id FROM users WHERE username = ?').get(userCheck.normalized) as { id: string } | undefined;
+  const existingByUsername = db.prepare('SELECT id, phone_e164 FROM users WHERE username = ?').get(userCheck.normalized) as
+    | { id: string; phone_e164: string }
+    | undefined;
 
   if (existingByPhone) {
     if (existingByPhone.account_status !== 'pending_verification') {
@@ -389,6 +403,19 @@ app.post('/api/auth/register', (req, res) => {
     if (!existingByPhone.password_hash || !verifyPassword(String(password), String(existingByPhone.password_hash))) {
       res.status(409).json({ error: 'A pending account already exists for this phone number. Sign in with your password to finish activation.' });
       return;
+    }
+    if (!existingByPhone.supabase_user_id && isSupabaseConfigured(process.env)) {
+      const supaResume = await registerPendingSupabaseAccount({
+        localUserId: String(existingByPhone.id),
+        phoneE164,
+        username: String(existingByPhone.username || userCheck.normalized),
+        displayName: String(existingByPhone.display_name || cleanDisplay),
+        bio: String(existingByPhone.bio || cleanBio),
+        password: String(password),
+      });
+      if (supaResume.synced && supaResume.supabaseUserId) {
+        db.prepare('UPDATE users SET supabase_user_id = ? WHERE id = ?').run(supaResume.supabaseUserId, existingByPhone.id);
+      }
     }
     const totpSecret = String(existingByPhone.totp_secret || generateTotpSecret());
     if (!existingByPhone.totp_secret) {
@@ -402,6 +429,7 @@ app.post('/api/auth/register', (req, res) => {
       username: existingByPhone.username,
       displayName: existingByPhone.display_name,
       accountStatus: 'pending_verification',
+      supabaseSynced: Boolean(existingByPhone.supabase_user_id || !isSupabaseConfigured(process.env)),
       activationToken,
       totpSecret,
       otpauthUrl,
@@ -416,6 +444,16 @@ app.post('/api/auth/register', (req, res) => {
     return;
   }
 
+  const supaConflict = await checkSupabaseIdentityConflict(phoneE164, userCheck.normalized);
+  if (supaConflict.phoneConflict) {
+    res.status(409).json({ error: 'An active account already exists for this phone number in Supabase. Sign in instead.' });
+    return;
+  }
+  if (supaConflict.usernameConflict) {
+    res.status(409).json({ error: 'That @username is already taken.' });
+    return;
+  }
+
   const userId = newId('usr');
   const pubKey = `pub_ed25519_${crypto.randomBytes(8).toString('hex')}`;
   const totpSecret = generateTotpSecret();
@@ -426,24 +464,52 @@ app.post('/api/auth/register', (req, res) => {
   const hashedRecoveryCodes = recoveryCodes.map((c) => hashSha256(c.replace(/-/g, '')));
   const passwordHash = hashPassword(String(password));
 
+  let supabaseUserId: string | null = null;
+  let supabaseSynced = false;
+  if (isSupabaseConfigured(process.env)) {
+    const supaReg = await registerPendingSupabaseAccount({
+      localUserId: userId,
+      phoneE164,
+      username: userCheck.normalized,
+      displayName: cleanDisplay,
+      bio: cleanBio,
+      password: String(password),
+    });
+    if (!supaReg.synced || !supaReg.supabaseUserId) {
+      if (supaReg.supabaseUserId) {
+        await deleteSupabaseAccount(supaReg.supabaseUserId).catch(() => undefined);
+      }
+      const isConflict = /already exists|duplicate|23505/i.test(supaReg.error || '');
+      res.status(isConflict ? 409 : 502).json({
+        error: isConflict
+          ? supaReg.error || 'Account with this phone or username already exists.'
+          : supaReg.error || 'Failed to sync registration with production Supabase database.',
+      });
+      return;
+    }
+    supabaseUserId = supaReg.supabaseUserId;
+    supabaseSynced = true;
+  }
+
   db.prepare(`
     INSERT INTO users (
       id, phone_e164, country_code, username, display_name, bio, status_text, presence_status,
       role, account_status, password_hash, failed_login_attempts, recovery_codes_hash_json,
-      verified, totp_secret, totp_enabled, public_key, onboarding_completed, created_at, last_login_at
+      verified, totp_secret, totp_enabled, public_key, onboarding_completed, supabase_user_id, created_at, last_login_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, 'Available', 'available', 'user', 'pending_verification', ?, 0, ?, 0, ?, 0, ?, 1, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, 'Available', 'available', 'user', 'pending_verification', ?, 0, ?, 0, ?, 0, ?, 1, ?, ?, ?)
   `).run(
     userId,
     phoneE164,
     String(dialCode),
     userCheck.normalized,
     cleanDisplay,
-    String(bio).trim().slice(0, 240),
+    cleanBio,
     passwordHash,
     JSON.stringify(hashedRecoveryCodes),
     totpSecret,
     pubKey,
+    supabaseUserId,
     now,
     now
   );
@@ -457,6 +523,7 @@ app.post('/api/auth/register', (req, res) => {
   logAuthEvent(userId, phoneE164, 'account_registered_pending', ip, 0, {
     username: userCheck.normalized,
     method: 'internet_only_totp_device_binding',
+    supabaseSynced,
   });
 
   const activationToken = signScopedToken({ sub: userId, purpose: 'activate' }, 1800);
@@ -468,6 +535,7 @@ app.post('/api/auth/register', (req, res) => {
     username: userCheck.normalized,
     displayName: cleanDisplay,
     accountStatus: 'pending_verification',
+    supabaseSynced,
     activationToken,
     totpSecret,
     otpauthUrl,
@@ -476,8 +544,12 @@ app.post('/api/auth/register', (req, res) => {
   });
 });
 
-app.post('/api/auth/activate', (req, res) => {
+app.post('/api/auth/activate', async (req, res) => {
   const ip = req.ip || '127.0.0.1';
+  if (isRateLimited(registerIpBuckets, `activate:${ip}`, 20, 10 * 60_000)) {
+    res.status(429).json({ error: 'Too many activation attempts. Try again in a few minutes.' });
+    return;
+  }
   const {
     activationToken,
     method = 'totp',
@@ -537,11 +609,24 @@ app.post('/api/auth/activate', (req, res) => {
   }
 
   const now = new Date().toISOString();
+  let supabaseSynced = false;
+  let nextSupabaseId = userRow.supabase_user_id ? String(userRow.supabase_user_id) : null;
+  if (isSupabaseConfigured(process.env)) {
+    const supaAct = await activateSupabaseAccount({
+      supabaseUserId: nextSupabaseId,
+      phoneE164: String(userRow.phone_e164),
+      username: String(userRow.username || ''),
+      displayName: String(userRow.display_name || ''),
+    });
+    supabaseSynced = supaAct.synced;
+    if (supaAct.supabaseUserId) nextSupabaseId = supaAct.supabaseUserId;
+  }
+
   db.prepare(`
     UPDATE users
-    SET account_status = 'active', verified = 1, totp_enabled = ?, onboarding_completed = 1, last_login_at = ?
+    SET account_status = 'active', verified = 1, totp_enabled = ?, onboarding_completed = 1, last_login_at = ?, supabase_user_id = COALESCE(?, supabase_user_id)
     WHERE id = ?
-  `).run(totpEnabledNext, now, userRow.id);
+  `).run(totpEnabledNext, now, nextSupabaseId, userRow.id);
 
   // Connect new active accounts with Elena Vance for immediate onboarding welcome
   if (userRow.id !== 'usr_elena_01') {
@@ -551,18 +636,23 @@ app.post('/api/auth/activate', (req, res) => {
 
   const updatedUser = db.prepare('SELECT * FROM users WHERE id = ?').get(userRow.id) as Record<string, unknown>;
   const { accessToken, sessionId } = issueSessionAndTokens(res, updatedUser, deviceName, deviceOs, ip);
-  logAuthEvent(String(userRow.id), String(userRow.phone_e164), 'account_activated', ip, 0, { method, sessionId });
+  logAuthEvent(String(userRow.id), String(userRow.phone_e164), 'account_activated', ip, 0, { method, sessionId, supabaseSynced });
 
   res.json({
     accessToken,
     sessionId,
+    supabaseSynced,
     user: formatUserRow(updatedUser),
     settings: getSettingsForUser(String(userRow.id)),
   });
 });
 
-app.post('/api/auth/login', (req, res) => {
+app.post('/api/auth/login', async (req, res) => {
   const ip = req.ip || '127.0.0.1';
+  if (isRateLimited(registerIpBuckets, `login:${ip}`, 30, 10 * 60_000)) {
+    res.status(429).json({ error: 'Too many sign-in attempts from this network. Try again in 10 minutes.' });
+    return;
+  }
   const {
     identifier = '',
     password = '',
@@ -674,12 +764,22 @@ app.post('/api/auth/login', (req, res) => {
   const now = new Date().toISOString();
   db.prepare('UPDATE users SET last_login_at = ?, presence_status = ? WHERE id = ?').run(now, 'available', userRow.id);
   const updatedUser = db.prepare('SELECT * FROM users WHERE id = ?').get(userRow.id) as Record<string, unknown>;
+  let supabaseAuthVerified = false;
+  if (updatedUser.supabase_user_id && isSupabaseConfigured(process.env)) {
+    const supaLogin = await verifySupabasePasswordAuth(String(updatedUser.phone_e164), String(password));
+    supabaseAuthVerified = supaLogin.ok;
+  }
   const { accessToken, sessionId } = issueSessionAndTokens(res, updatedUser, deviceName, deviceOs, ip);
-  logAuthEvent(String(userRow.id), String(userRow.phone_e164), 'login_success', ip, 0, { sessionId, deviceName });
+  logAuthEvent(String(userRow.id), String(userRow.phone_e164), 'login_success', ip, 0, {
+    sessionId,
+    deviceName,
+    supabaseAuthVerified,
+  });
 
   res.json({
     accessToken,
     sessionId,
+    supabaseAuthVerified,
     user: formatUserRow(updatedUser),
     settings: getSettingsForUser(String(userRow.id)),
   });
@@ -828,7 +928,7 @@ app.post('/api/auth/password-reset/request', (req, res) => {
   });
 });
 
-app.post('/api/auth/password-reset/confirm', (req, res) => {
+app.post('/api/auth/password-reset/confirm', async (req, res) => {
   const ip = req.ip || '127.0.0.1';
   const { identifier = '', method = 'recovery_code', verificationValue = '', newPassword = '', approvalId, pollToken } = req.body as {
     identifier?: string;
@@ -891,6 +991,9 @@ app.post('/api/auth/password-reset/confirm', (req, res) => {
     userRow.id
   );
   db.prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL').run(now, userRow.id);
+  if (userRow.supabase_user_id && isSupabaseConfigured(process.env)) {
+    await syncSupabasePasswordReset(String(userRow.supabase_user_id), String(newPassword));
+  }
   logAuthEvent(String(userRow.id), String(userRow.phone_e164), 'password_reset_completed', ip, 0, { method });
 
   res.json({ ok: true, message: 'Password updated and all previous sessions revoked. Sign in with your new password.' });
@@ -927,8 +1030,8 @@ app.post('/api/auth/refresh', (req, res) => {
     return;
   }
   const userRow = db.prepare('SELECT * FROM users WHERE id = ?').get(session.user_id) as Record<string, unknown> | undefined;
-  if (!userRow || userRow.suspended) {
-    res.status(401).json({ error: 'Account unavailable' });
+  if (!userRow || userRow.suspended || (userRow.account_status && userRow.account_status !== 'active')) {
+    res.status(401).json({ error: 'Account unavailable or pending verification' });
     return;
   }
   const newRawRefresh = crypto.randomBytes(32).toString('hex');
@@ -982,7 +1085,7 @@ app.get('/api/auth/audit-logs', requireAuth, (req: AuthedRequest, res) => {
   res.json({ logs });
 });
 
-app.get('/api/auth/username-available', (req, res) => {
+app.get('/api/auth/username-available', async (req, res) => {
   const validation = validateUsername(String(req.query.username ?? ''));
   if (!validation.valid) {
     res.json({ available: false, error: validation.error });
@@ -993,10 +1096,25 @@ app.get('/api/auth/username-available', (req, res) => {
   const existing = currentUserId
     ? db.prepare('SELECT id FROM users WHERE username = ? AND id != ?').get(validation.normalized, currentUserId)
     : db.prepare('SELECT id FROM users WHERE username = ?').get(validation.normalized);
-  res.json({ available: !existing, normalized: validation.normalized });
+
+  if (existing) {
+    res.json({ available: false, normalized: validation.normalized });
+    return;
+  }
+
+  let excludeSupabaseId: string | null = null;
+  if (currentUserId) {
+    const row = db.prepare('SELECT supabase_user_id FROM users WHERE id = ?').get(currentUserId) as
+      | { supabase_user_id?: string | null }
+      | undefined;
+    excludeSupabaseId = row?.supabase_user_id || null;
+  }
+
+  const supaCheck = await isSupabaseUsernameTaken(validation.normalized, excludeSupabaseId);
+  res.json({ available: !supaCheck.taken, normalized: validation.normalized });
 });
 
-app.post('/api/auth/profile', requireAuth, (req: AuthedRequest, res) => {
+app.post('/api/auth/profile', requireAuth, async (req: AuthedRequest, res) => {
   const { display_name, username, bio, status_text, presence_status, avatar_url, onboarding_completed } = req.body as Record<string, unknown>;
   const current = db.prepare('SELECT * FROM users WHERE id = ?').get(req.auth!.userId) as Record<string, unknown>;
   let cleanUsername = current.username as string | null;
@@ -1012,6 +1130,11 @@ app.post('/api/auth/profile', requireAuth, (req: AuthedRequest, res) => {
       res.status(409).json({ error: 'Username is already taken.' });
       return;
     }
+    const supaTaken = await isSupabaseUsernameTaken(check.normalized, (current.supabase_user_id as string | null) || null);
+    if (supaTaken.taken) {
+      res.status(409).json({ error: 'Username is already taken.' });
+      return;
+    }
     cleanUsername = check.normalized;
   }
 
@@ -1021,6 +1144,7 @@ app.post('/api/auth/profile', requireAuth, (req: AuthedRequest, res) => {
     return;
   }
 
+  const nextBio = typeof bio === 'string' ? bio.slice(0, 240) : String(current.bio || '');
   db.prepare(`
     UPDATE users
     SET display_name = ?, username = ?, bio = ?, status_text = ?, presence_status = ?, avatar_url = ?, onboarding_completed = ?
@@ -1028,13 +1152,22 @@ app.post('/api/auth/profile', requireAuth, (req: AuthedRequest, res) => {
   `).run(
     nextDisplay,
     cleanUsername,
-    typeof bio === 'string' ? bio.slice(0, 240) : current.bio,
+    nextBio,
     typeof status_text === 'string' ? status_text.slice(0, 120) : current.status_text,
     typeof presence_status === 'string' ? presence_status : current.presence_status,
     avatar_url !== undefined ? (avatar_url ? String(avatar_url) : null) : current.avatar_url,
     onboarding_completed !== undefined ? (onboarding_completed ? 1 : 0) : 1,
     req.auth!.userId
   );
+
+  if (current.supabase_user_id && isSupabaseConfigured(process.env)) {
+    await syncSupabaseProfileUpdate({
+      supabaseUserId: String(current.supabase_user_id),
+      username: cleanUsername,
+      displayName: nextDisplay,
+      bio: nextBio,
+    });
+  }
 
   const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(req.auth!.userId) as Record<string, unknown>;
   res.json({ user: formatUserRow(updated) });
@@ -3039,7 +3172,11 @@ app.get('/api/announcements', (_req, res) => {
 });
 
 app.get('/api/admin/overview', requireAuth, requireAdmin, (_req: AuthedRequest, res) => {
-  const users = db.prepare('SELECT id, phone_e164, username, display_name, role, verified, suspended, created_at, last_login_at FROM users ORDER BY created_at DESC').all();
+  const users = db
+    .prepare(
+      'SELECT id, phone_e164, username, display_name, role, account_status, verified, suspended, supabase_user_id, created_at, last_login_at FROM users ORDER BY created_at DESC'
+    )
+    .all();
   const reports = db
     .prepare(`SELECT r.*, u.display_name as reporter_name FROM abuse_reports r JOIN users u ON u.id = r.reporter_id ORDER BY r.created_at DESC`)
     .all();
@@ -3053,17 +3190,54 @@ app.get('/api/admin/overview', requireAuth, requireAdmin, (_req: AuthedRequest, 
   res.json({ users, reports, auditLogs, stats });
 });
 
-app.patch('/api/admin/users/:id/suspend', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
+app.patch('/api/admin/users/:id/suspend', requireAuth, requireAdmin, async (req: AuthedRequest, res) => {
   const { suspended } = req.body as { suspended: boolean };
   if (req.params.id === req.auth!.userId) {
     res.status(400).json({ error: 'Cannot suspend your own administrator account.' });
+    return;
+  }
+  const target = db.prepare('SELECT id, supabase_user_id, display_name FROM users WHERE id = ?').get(req.params.id) as
+    | { id: string; supabase_user_id?: string | null; display_name: string }
+    | undefined;
+  if (!target) {
+    res.status(404).json({ error: 'User not found.' });
     return;
   }
   db.prepare('UPDATE users SET suspended = ? WHERE id = ?').run(suspended ? 1 : 0, req.params.id);
   if (suspended) {
     db.prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL').run(new Date().toISOString(), req.params.id);
   }
+  if (target.supabase_user_id && isSupabaseConfigured(process.env)) {
+    await syncSupabaseProfileUpdate({
+      supabaseUserId: target.supabase_user_id,
+      displayName: target.display_name,
+      status: suspended ? 'SUSPENDED' : 'ACTIVE',
+    });
+  }
   res.json({ ok: true });
+});
+
+app.delete('/api/admin/users/:id', requireAuth, requireAdmin, async (req: AuthedRequest, res) => {
+  if (req.params.id === req.auth!.userId) {
+    res.status(400).json({ error: 'Cannot delete your own administrator account.' });
+    return;
+  }
+  const target = db.prepare('SELECT id, role, supabase_user_id FROM users WHERE id = ?').get(req.params.id) as
+    | { id: string; role: string; supabase_user_id?: string | null }
+    | undefined;
+  if (!target) {
+    res.status(404).json({ error: 'User not found.' });
+    return;
+  }
+  if (target.role === 'admin') {
+    res.status(403).json({ error: 'Administrator accounts cannot be deleted via API.' });
+    return;
+  }
+  if (target.supabase_user_id && isSupabaseConfigured(process.env)) {
+    await deleteSupabaseAccount(target.supabase_user_id);
+  }
+  db.prepare('DELETE FROM users WHERE id = ?').run(target.id);
+  res.json({ ok: true, deletedSupabase: Boolean(target.supabase_user_id) });
 });
 
 app.patch('/api/admin/reports/:id', requireAuth, requireAdmin, (req: AuthedRequest, res) => {
@@ -3131,7 +3305,7 @@ app.delete('/api/admin/quarantine/:sha256', requireAuth, requireAdmin, (req: Aut
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, allowedHosts: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);

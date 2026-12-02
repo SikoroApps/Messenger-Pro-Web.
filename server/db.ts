@@ -436,6 +436,9 @@ export function initSchema(): void {
   if (!colSet.has('recovery_codes_hash_json')) {
     db.exec(`ALTER TABLE users ADD COLUMN recovery_codes_hash_json TEXT NOT NULL DEFAULT '[]';`);
   }
+  if (!colSet.has('supabase_user_id')) {
+    db.exec(`ALTER TABLE users ADD COLUMN supabase_user_id TEXT;`);
+  }
 
   const attCols = db.prepare(`PRAGMA table_info(attachments)`).all() as Array<{ name: string }>;
   const attSet = new Set(attCols.map((c) => c.name));

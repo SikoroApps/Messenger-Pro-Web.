@@ -37,8 +37,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ currentUser }) =
   } | null>(null);
   const [supabaseLive, setSupabaseLive] = useState<{
     configured: boolean;
+    serviceRoleConfigured: boolean;
+    projectHost?: string;
     reachable: boolean;
     authHealthy: boolean;
+    authAdminReady: boolean;
+    profilesTableReady: boolean;
+    rlsStatus?: { enforcedForAnon: boolean; anonProfilesStatus: number | null };
     latencyMs: number | null;
     error?: string;
   } | null>(null);
@@ -307,7 +312,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ currentUser }) =
                     </div>
                     {supabaseLive && (
                       <div className="text-xs font-mono text-slate-600 dark:text-slate-300">
-                        Supabase Probe: {supabaseLive.authHealthy ? 'HEALTHY' : 'UNAVAILABLE'} · Reachable: {String(supabaseLive.reachable)}
+                        Supabase Probe ({supabaseLive.projectHost || 'not configured'}): {supabaseLive.authHealthy ? 'HEALTHY' : 'UNAVAILABLE'} · Auth Admin: {String(supabaseLive.authAdminReady)} · Profiles: {String(supabaseLive.profilesTableReady)} · Anon RLS Enforced: {String(Boolean(supabaseLive.rlsStatus?.enforcedForAnon))}
                         {supabaseLive.latencyMs !== null ? ` · ${supabaseLive.latencyMs}ms` : ''}
                         {supabaseLive.error ? ` · ${supabaseLive.error}` : ''}
                       </div>

@@ -151,13 +151,14 @@ function encodeStunAttr(type: number, value: Buffer): Buffer {
   return attr;
 }
 
-function parseStunAttributes(buf: Buffer): { realm?: string; nonce?: string; errorCode?: number } {
+function parseStunAttributes(buf: Buffer): { realm?: string; nonce?: string; errorCode?: number; errorReason?: string } {
   const msgLen = buf.readUInt16BE(2);
   const end = Math.min(buf.length, 20 + msgLen);
   let offset = 20;
   let realm: string | undefined;
   let nonce: string | undefined;
   let errorCode: number | undefined;
+  let errorReason: string | undefined;
   while (offset + 4 <= end) {
     const attrType = buf.readUInt16BE(offset);
     const attrLen = buf.readUInt16BE(offset + 2);
@@ -168,10 +169,11 @@ function parseStunAttributes(buf: Buffer): { realm?: string; nonce?: string; err
     else if (attrType === 0x0015) nonce = val.toString('utf8');
     else if (attrType === 0x0009 && attrLen >= 4) {
       errorCode = (val[2] & 0x07) * 100 + val[3];
+      if (attrLen > 4) errorReason = val.subarray(4).toString('utf8');
     }
     offset += 4 + ((attrLen + 3) & ~3);
   }
-  return { realm, nonce, errorCode };
+  return { realm, nonce, errorCode, errorReason };
 }
 
 export function buildAuthenticatedTurnAllocatePacket(params: {
@@ -281,6 +283,7 @@ async function probeSingleTurnEndpoint(
         }
 
         const isAuthSuccess = check.msgType === 0x0103;
+        const respAttrs = !isAuthSuccess ? parseStunAttributes(msg) : {};
         done({
           scheme: parsed.scheme,
           transport: 'udp',
@@ -290,7 +293,11 @@ async function probeSingleTurnEndpoint(
           authenticated: isAuthSuccess,
           latencyMs: Date.now() - started,
           responseCode: check.msgTypeHex,
-          ...(!isAuthSuccess && stage === 'auth' ? { error: 'TURN authentication rejected' } : {}),
+          ...(!isAuthSuccess && stage === 'auth'
+            ? {
+                error: `TURN authentication rejected${respAttrs.errorCode ? ` (STUN ${respAttrs.errorCode}${respAttrs.errorReason ? `: ${respAttrs.errorReason}` : ''})` : ''}`,
+              }
+            : {}),
         });
       });
 
