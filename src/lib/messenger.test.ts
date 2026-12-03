@@ -10,6 +10,7 @@ import {
   validatePasswordStrength,
   hashContactPhoneClient,
   extractNormalizedPhonesFromText,
+  parseLoginIdentifier,
 } from './phone';
 import {
   parseMessageFormatting,
@@ -26,7 +27,8 @@ import {
 } from './crypto';
 import { FEATURE_REGISTRY, PHASE_SUMMARIES } from './featureRegistry';
 import dgram from 'node:dgram';
-import { hashContactPhoneServer, hashPassword, verifyPassword, generateTotpSecret, generateTotpCode, verifyTotpCode } from '../../server/auth';
+import http from 'node:http';
+import { hashContactPhoneServer, hashPassword, verifyPassword, generateTotpSecret, generateTotpCode, verifyTotpCode } from '../../server/authCrypto';
 import {
   buildIceConfiguration,
   buildTurnAllocateProbePacket,
@@ -44,9 +46,11 @@ import {
 } from '../../server/webauthn';
 import {
   activateSupabaseAccount,
+  authenticateSupabaseAccount,
   checkSupabaseIdentityConflict,
   isSupabaseConfigured,
   isSupabaseUsernameTaken,
+  mapSupabaseAccountStatus,
   probeSupabaseHealth,
   registerPendingSupabaseAccount,
 } from '../../server/supabase';
@@ -75,6 +79,27 @@ test('Username validation enforces length and allowed characters', () => {
   assert.deepEqual(validateUsername('@Elena_Vance'), { valid: true, normalized: 'elena_vance' });
   assert.equal(validateUsername('ab').valid, false);
   assert.equal(validateUsername('bad name!').valid, false);
+});
+
+test('Login identifiers strip @, ignore username case, and normalize formatted phone numbers', () => {
+  const withAt = parseLoginIdentifier('@Elena_Vance');
+  assert.equal(withAt.usernameLower, 'elena_vance');
+  assert.equal(withAt.phoneE164, null);
+
+  const withoutAt = parseLoginIdentifier('ELENA_VANCE');
+  assert.equal(withoutAt.usernameLower, 'elena_vance');
+
+  const formatted = parseLoginIdentifier('+1 (415) 555-0101');
+  assert.equal(formatted.phoneE164, '+14155550101');
+  assert.equal(formatted.phoneDigits, '14155550101');
+  assert.equal(formatted.usernameLower, null);
+
+  const international = parseLoginIdentifier('0044 7700 900103');
+  assert.equal(international.phoneE164, '+447700900103');
+
+  const bare = parseLoginIdentifier('14155550101');
+  assert.equal(bare.phoneE164, '+14155550101');
+  assert.equal(bare.usernameLower, '14155550101');
 });
 
 test('Password strength and scrypt hashing enforce strong passwords and timing-safe verification', () => {
@@ -405,6 +430,257 @@ test('Supabase config detection, identity conflict checks, and unconfigured heal
     {}
   );
   assert.equal(act.synced, false);
+});
+
+test('Supabase-only accounts sign in by @username, case, and phone; pending stays pending; wrong password fails', async () => {
+  type MockProfile = {
+    id: string;
+    username: string;
+    username_lower: string | null;
+    display_name: string;
+    phone: string | null;
+    email: string | null;
+    bio: string;
+    status: string;
+  };
+  type MockAuthUser = {
+    id: string;
+    phone?: string;
+    email?: string;
+    phone_confirmed_at?: string | null;
+    user_metadata?: Record<string, unknown>;
+  };
+
+  const profiles: MockProfile[] = [
+    {
+      id: 'uuid-alice',
+      username: 'Alice',
+      username_lower: 'alice',
+      display_name: 'Alice Example',
+      phone: '+14155550111',
+      email: null,
+      bio: '',
+      status: 'ACTIVE',
+    },
+    {
+      id: 'uuid-bob',
+      username: 'bob',
+      username_lower: 'bob',
+      display_name: 'Bob Pending',
+      phone: '+14155550112',
+      email: null,
+      bio: '',
+      status: 'PENDING_VERIFICATION',
+    },
+    {
+      id: 'uuid-charlie',
+      username: 'Charlie',
+      username_lower: null,
+      display_name: 'Charlie Legacy',
+      phone: '+14155550113',
+      email: null,
+      bio: '',
+      status: 'ACTIVE',
+    },
+  ];
+  const authUsers = new Map<string, MockAuthUser>([
+    ['uuid-alice', { id: 'uuid-alice', phone: '+14155550111', phone_confirmed_at: '2026-01-01T00:00:00.000Z', user_metadata: { role: 'admin' } }],
+    ['uuid-bob', { id: 'uuid-bob', phone: '+14155550112', phone_confirmed_at: null, user_metadata: {} }],
+    ['uuid-charlie', { id: 'uuid-charlie', phone: '+14155550113', phone_confirmed_at: '2026-01-01T00:00:00.000Z', user_metadata: {} }],
+    [
+      'uuid-dana',
+      {
+        id: 'uuid-dana',
+        phone: '+14155550114',
+        phone_confirmed_at: '2026-01-01T00:00:00.000Z',
+        user_metadata: { username: 'Dana', username_lower: 'dana', display_name: 'Dana Authonly', account_status: 'active' },
+      },
+    ],
+  ]);
+  const passwords = new Map<string, { id: string; password: string; confirmed: boolean }>([
+    ['+14155550111', { id: 'uuid-alice', password: 'Correct#Pass123', confirmed: true }],
+    ['+14155550112', { id: 'uuid-bob', password: 'Correct#Pass123', confirmed: false }],
+    ['+14155550113', { id: 'uuid-charlie', password: 'Correct#Pass123', confirmed: true }],
+    ['+14155550114', { id: 'uuid-dana', password: 'Correct#Pass123', confirmed: true }],
+  ]);
+  let capturedProfileUpsert: Record<string, unknown> | null = null;
+  let capturedAuthCreate: Record<string, unknown> | null = null;
+
+  const readBody = (req: http.IncomingMessage) =>
+    new Promise<Record<string, any>>((resolve) => {
+      let data = '';
+      req.on('data', (chunk) => {
+        data += chunk;
+      });
+      req.on('end', () => {
+        try {
+          resolve(JSON.parse(data || '{}'));
+        } catch {
+          resolve({});
+        }
+      });
+    });
+
+  const mockServer = http.createServer(async (req, res) => {
+    const url = new URL(req.url || '/', 'http://127.0.0.1');
+    const send = (status: number, body: unknown) => {
+      res.statusCode = status;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify(body));
+    };
+
+    if (req.method === 'GET' && url.pathname === '/rest/v1/profiles') {
+      let rows = profiles;
+      const phoneFilter = url.searchParams.get('phone');
+      const usernameLowerFilter = url.searchParams.get('username_lower');
+      const usernameFilter = url.searchParams.get('username');
+      if (phoneFilter?.startsWith('eq.')) {
+        const target = phoneFilter.slice(3);
+        rows = profiles.filter((p) => p.phone === target);
+      } else if (phoneFilter?.startsWith('like.')) {
+        const suffix = phoneFilter.slice(5).replace(/^\*/, '');
+        rows = profiles.filter((p) => (p.phone || '').replace(/\D/g, '').endsWith(suffix));
+      } else if (usernameLowerFilter?.startsWith('eq.')) {
+        const target = usernameLowerFilter.slice(3);
+        rows = profiles.filter((p) => p.username_lower === target);
+      } else if (usernameFilter?.startsWith('ilike.')) {
+        const target = usernameFilter.slice(6).toLowerCase();
+        rows = profiles.filter((p) => String(p.username || '').toLowerCase() === target);
+      } else {
+        rows = [];
+      }
+      send(200, rows);
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname === '/auth/v1/admin/users') {
+      send(200, { users: Array.from(authUsers.values()) });
+      return;
+    }
+
+    if (req.method === 'GET' && url.pathname.startsWith('/auth/v1/admin/users/')) {
+      const id = decodeURIComponent(url.pathname.split('/').pop() || '');
+      const user = authUsers.get(id);
+      if (!user) send(404, { message: 'User not found' });
+      else send(200, user);
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/auth/v1/token') {
+      const body = await readBody(req);
+      const credential = passwords.get(String(body.phone || body.email || ''));
+      if (!credential || credential.password !== body.password) {
+        send(400, { code: 'invalid_credentials', error_description: 'Invalid login credentials' });
+        return;
+      }
+      if (!credential.confirmed) {
+        send(400, { code: 'phone_not_confirmed', message: 'Phone not confirmed' });
+        return;
+      }
+      send(200, { user: { id: credential.id } });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/auth/v1/admin/users') {
+      const body = await readBody(req);
+      capturedAuthCreate = body;
+      const id = 'uuid-new-user';
+      authUsers.set(id, {
+        id,
+        phone: body.phone,
+        phone_confirmed_at: null,
+        user_metadata: body.user_metadata || {},
+      });
+      send(200, { id });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/rest/v1/profiles') {
+      capturedProfileUpsert = await readBody(req);
+      send(201, [capturedProfileUpsert]);
+      return;
+    }
+
+    send(404, { message: 'Not found' });
+  });
+
+  await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+  const address = mockServer.address();
+  const port = typeof address === 'object' && address ? address.port : 0;
+  const env = {
+    SUPABASE_URL: `http://127.0.0.1:${port}`,
+    SUPABASE_ANON_KEY: 'anon-test-key',
+    SUPABASE_SERVICE_ROLE_KEY: 'service-test-key',
+  };
+
+  try {
+    assert.equal(mapSupabaseAccountStatus('ACTIVE'), 'active');
+    assert.equal(mapSupabaseAccountStatus('PENDING_VERIFICATION'), 'pending_verification');
+    assert.equal(mapSupabaseAccountStatus('banned'), 'suspended');
+
+    const alice = await authenticateSupabaseAccount(parseLoginIdentifier('@ALICE'), 'Correct#Pass123', env);
+    assert.equal(alice.found, true);
+    assert.equal(alice.verified, true);
+    assert.equal(alice.accountStatus, 'active');
+    assert.equal(alice.supabaseUserId, 'uuid-alice');
+    assert.equal(alice.profile?.usernameLower, 'alice');
+
+    const aliceByPhone = await authenticateSupabaseAccount(
+      parseLoginIdentifier('+1 (415) 555-0111'),
+      'Correct#Pass123',
+      env
+    );
+    assert.equal(aliceByPhone.found, true);
+    assert.equal(aliceByPhone.verified, true);
+    assert.equal(aliceByPhone.supabaseUserId, 'uuid-alice');
+
+    const legacyCase = await authenticateSupabaseAccount(parseLoginIdentifier('cHaRlIe'), 'Correct#Pass123', env);
+    assert.equal(legacyCase.found, true);
+    assert.equal(legacyCase.verified, true);
+    assert.equal(legacyCase.supabaseUserId, 'uuid-charlie');
+
+    const wrongPassword = await authenticateSupabaseAccount(parseLoginIdentifier('alice'), 'Wrong#Pass123', env);
+    assert.equal(wrongPassword.found, true);
+    assert.equal(wrongPassword.verified, false);
+
+    const pending = await authenticateSupabaseAccount(parseLoginIdentifier('bob'), 'Correct#Pass123', env);
+    assert.equal(pending.found, true);
+    assert.equal(pending.verified, true);
+    assert.equal(pending.requiresConfirmation, true);
+    assert.equal(pending.accountStatus, 'pending_verification');
+
+    const missing = await authenticateSupabaseAccount(parseLoginIdentifier('missing_user'), 'Correct#Pass123', env);
+    assert.equal(missing.found, false);
+    assert.equal(missing.verified, false);
+
+    const authOnly = await authenticateSupabaseAccount(parseLoginIdentifier('@DANA'), 'Correct#Pass123', env);
+    assert.equal(authOnly.found, true);
+    assert.equal(authOnly.verified, true);
+    assert.equal(authOnly.supabaseUserId, 'uuid-dana');
+    assert.equal(authOnly.profile?.usernameLower, 'dana');
+    assert.equal(authOnly.accountStatus, 'active');
+
+    const authOnlyWrong = await authenticateSupabaseAccount(parseLoginIdentifier('dana'), 'Wrong#Pass123', env);
+    assert.equal(authOnlyWrong.found, true);
+    assert.equal(authOnlyWrong.verified, false);
+
+    const registered = await registerPendingSupabaseAccount(
+      {
+        localUserId: 'usr_test',
+        phoneE164: '+14155550199',
+        username: 'Test_User',
+        displayName: 'Test User',
+        password: 'Correct#Pass123',
+      },
+      env
+    );
+    assert.equal(registered.synced, true);
+    assert.equal((capturedProfileUpsert as Record<string, unknown> | null)?.username_lower, 'test_user');
+    const createdAuth = capturedAuthCreate as { user_metadata?: Record<string, unknown> } | null;
+    assert.equal(createdAuth?.user_metadata?.username_lower, 'test_user');
+  } finally {
+    await new Promise<void>((resolve, reject) => mockServer.close((err) => (err ? reject(err) : resolve())));
+  }
 });
 
 test('TURN URI parser, RFC-5766 Allocate probe packet, and live UDP TURN handshake probe succeed without leaking credentials', async () => {

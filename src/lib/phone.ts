@@ -108,6 +108,59 @@ export function maskPhoneDisplay(e164: string): string {
   return `${e164.slice(0, 4)} •••• ${e164.slice(-4)}`;
 }
 
+export interface ParsedLoginIdentifier {
+  raw: string;
+  usernameLower: string | null;
+  phoneE164: string | null;
+  phoneDigits: string | null;
+  explicitPhone: boolean;
+}
+
+/**
+ * Normalize a sign-in identifier without guessing a user's country.
+ *
+ * Usernames are case-insensitive and an optional leading "@" is ignored.
+ * Phone numbers may use spaces, dots, parentheses, or hyphens, may be written
+ * with a leading "+" or "00", or may be supplied as bare digits with the
+ * country code already included.
+ */
+export function parseLoginIdentifier(input: string): ParsedLoginIdentifier {
+  const raw = String(input ?? '').trim();
+  const withoutLeadingAt = raw.replace(/^@+/, '');
+  const compact = raw.replace(/[\s().-]/g, '');
+  const usernameLower = withoutLeadingAt ? withoutLeadingAt.toLowerCase() : null;
+
+  let phoneE164: string | null = null;
+  let phoneDigits: string | null = null;
+  let explicitPhone = false;
+
+  if (/^\+\d{7,15}$/.test(compact)) {
+    phoneE164 = compact;
+    phoneDigits = compact.slice(1);
+    explicitPhone = true;
+  } else if (/^00\d{7,15}$/.test(compact)) {
+    phoneE164 = `+${compact.slice(2)}`;
+    phoneDigits = compact.slice(2);
+    explicitPhone = true;
+  } else if (/^[1-9]\d{6,14}$/.test(compact) && !/[a-z_]/i.test(raw)) {
+    phoneE164 = `+${compact}`;
+    phoneDigits = compact;
+    explicitPhone = /[\s().-]/.test(raw);
+  }
+
+  // A digits-only value can legitimately be a username too. Keep both
+  // interpretations so callers can try username first, then phone.
+  const hasUsernameShape = Boolean(usernameLower && /^[a-z0-9_]+$/i.test(usernameLower));
+
+  return {
+    raw,
+    usernameLower: hasUsernameShape ? usernameLower : null,
+    phoneE164,
+    phoneDigits,
+    explicitPhone,
+  };
+}
+
 export function validateUsername(username: string): { valid: boolean; normalized: string; error?: string } {
   const normalized = username.trim().toLowerCase().replace(/^@/, '');
   if (normalized.length < 3 || normalized.length > 24) {

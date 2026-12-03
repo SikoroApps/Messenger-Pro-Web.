@@ -12,15 +12,17 @@ import { scanAttachmentBuffer } from './server/scanner';
 import { generateWebAuthnChallenge, verifyWebAuthnAssertion, verifyWebAuthnRegistrationClientData } from './server/webauthn';
 import {
   activateSupabaseAccount,
+  authenticateSupabaseAccount,
   checkSupabaseIdentityConflict,
   deleteSupabaseAccount,
   isSupabaseConfigured,
   isSupabaseUsernameTaken,
+  mapSupabaseAccountStatus,
   probeSupabaseHealth,
   registerPendingSupabaseAccount,
   syncSupabasePasswordReset,
   syncSupabaseProfileUpdate,
-  verifySupabasePasswordAuth,
+  type SupabaseLoginProfile,
 } from './server/supabase';
 import {
   AuthedRequest,
@@ -49,7 +51,7 @@ import {
   isAiConfigured,
   runAiTextTask,
 } from './server/ai';
-import { validatePasswordStrength, validatePhoneNumber, validateUsername } from './src/lib/phone';
+import { COUNTRY_CODES, parseLoginIdentifier, validatePasswordStrength, validatePhoneNumber, validateUsername } from './src/lib/phone';
 import { extractHashtags } from './src/lib/crypto';
 import { FEATURE_REGISTRY, PHASE_SUMMARIES } from './src/lib/featureRegistry';
 
@@ -305,16 +307,189 @@ function isRateLimited(bucketMap: Map<string, number[]>, key: string, maxRequest
 }
 
 function findUserByIdentifier(identifier: string): Record<string, unknown> | undefined {
-  const raw = identifier.trim();
-  if (!raw) return undefined;
-  const cleanedPhone = raw.replace(/[\s()-]/g, '');
-  if (cleanedPhone.startsWith('+') && /^\+[1-9]\d{6,14}$/.test(cleanedPhone)) {
-    return db.prepare('SELECT * FROM users WHERE phone_e164 = ?').get(cleanedPhone) as Record<string, unknown> | undefined;
+  const parsed = parseLoginIdentifier(identifier);
+  if (!parsed.raw) return undefined;
+
+  // Usernames are always matched case-insensitively, with or without a leading "@".
+  if (parsed.usernameLower) {
+    const byUsername = db.prepare('SELECT * FROM users WHERE lower(username) = ?').get(parsed.usernameLower) as
+      | Record<string, unknown>
+      | undefined;
+    if (byUsername) return byUsername;
   }
-  const cleanUser = raw.replace(/^@/, '').toLowerCase();
-  return db.prepare('SELECT * FROM users WHERE username = ? OR phone_e164 = ?').get(cleanUser, cleanedPhone) as
-    | Record<string, unknown>
+
+  if (parsed.phoneE164) {
+    const byPhone = db.prepare('SELECT * FROM users WHERE phone_e164 = ?').get(parsed.phoneE164) as
+      | Record<string, unknown>
+      | undefined;
+    if (byPhone) return byPhone;
+  }
+
+  if (parsed.phoneDigits) {
+    const byDigits = db.prepare(`SELECT * FROM users WHERE REPLACE(phone_e164, '+', '') = ?`).get(parsed.phoneDigits) as
+      | Record<string, unknown>
+      | undefined;
+    if (byDigits) return byDigits;
+
+    // Support formatted national numbers (for example "415 555 0101") while
+    // refusing to guess between two local accounts with the same suffix.
+    if (parsed.phoneDigits.length >= 7) {
+      const bySuffix = db
+        .prepare(`SELECT * FROM users WHERE REPLACE(phone_e164, '+', '') LIKE ? ORDER BY length(phone_e164) ASC LIMIT 2`)
+        .all(`%${parsed.phoneDigits}`) as Record<string, unknown>[];
+      if (bySuffix.length === 1) return bySuffix[0];
+    }
+  }
+
+  return undefined;
+}
+
+function dialCodeForPhone(phoneE164: string | null): string {
+  const digits = String(phoneE164 || '').replace(/\D/g, '');
+  const match = [...COUNTRY_CODES]
+    .sort((a, b) => b.dial.length - a.dial.length)
+    .find((country) => digits.startsWith(country.dial.replace('+', '')));
+  return match?.dial || '+1';
+}
+
+function localUsernameForSupabaseProfile(profile: SupabaseLoginProfile, excludeUserId?: string): string {
+  const candidate = validateUsername(profile.usernameLower || profile.username || '');
+  const fallbackId = String(profile.id || '').replace(/[^a-z0-9]/gi, '').slice(0, 12).toLowerCase() || crypto.randomBytes(4).toString('hex');
+  let username = candidate.valid ? candidate.normalized : `user_${fallbackId}`;
+  if (username.length < 3) username = `user_${fallbackId}`;
+
+  const conflict = db.prepare('SELECT id FROM users WHERE lower(username) = ? AND id != ?').get(username, excludeUserId || '') as
+    | { id: string }
     | undefined;
+  if (conflict) {
+    const suffix = fallbackId.slice(0, 8);
+    username = `${username.slice(0, 24 - suffix.length - 1)}_${suffix}`;
+  }
+  return username.slice(0, 24);
+}
+
+function ensureLocalUserFromSupabase(
+  profile: SupabaseLoginProfile,
+  supabaseUserId: string,
+  password: string
+): Record<string, unknown> {
+  const now = new Date().toISOString();
+  const accountStatus = mapSupabaseAccountStatus(profile.status || profile.accountStatus);
+  const active = accountStatus === 'active';
+  const suspended = accountStatus === 'suspended' ? 1 : 0;
+  const passwordHash = hashPassword(password);
+
+  let existing =
+    (db.prepare('SELECT * FROM users WHERE supabase_user_id = ?').get(supabaseUserId) as Record<string, unknown> | undefined) ||
+    (profile.phoneE164
+      ? (db.prepare('SELECT * FROM users WHERE phone_e164 = ?').get(profile.phoneE164) as Record<string, unknown> | undefined)
+      : undefined) ||
+    (profile.usernameLower
+      ? (db
+          .prepare('SELECT * FROM users WHERE lower(username) = ?')
+          .get(profile.usernameLower) as Record<string, unknown> | undefined)
+      : undefined);
+
+  if (!existing && profile.email) {
+    // Older local rows may only be discoverable by a previously linked ID;
+    // the phone/username checks above cover all accounts created by this app.
+  }
+
+  if (existing) {
+    const nextStatus = accountStatus;
+    const nextActive = nextStatus === 'active';
+    const nextSuspended = accountStatus === 'suspended' ? 1 : Number(existing.suspended || 0);
+    const nextVerified = nextActive ? 1 : 0;
+    let nextUsername = String(existing.username || '');
+    if (profile.usernameLower && profile.usernameLower !== nextUsername.toLowerCase()) {
+      nextUsername = localUsernameForSupabaseProfile(profile, String(existing.id));
+    }
+    const nextTotpSecret = existing.totp_secret
+      ? String(existing.totp_secret)
+      : nextStatus === 'pending_verification'
+        ? generateTotpSecret()
+        : null;
+    const nextRole =
+      profile.role === 'admin' || profile.role === 'moderator' ? profile.role : String(existing.role || 'user');
+
+    db.prepare(`
+      UPDATE users SET
+        phone_e164 = ?, username = ?, display_name = ?, bio = ?, account_status = ?, verified = ?,
+        suspended = ?, password_hash = ?, supabase_user_id = ?, role = ?, totp_secret = ?,
+        onboarding_completed = ?, last_login_at = ?
+      WHERE id = ?
+    `).run(
+      profile.phoneE164 || existing.phone_e164,
+      nextUsername,
+      profile.displayName || existing.display_name,
+      profile.bio || existing.bio || '',
+      nextStatus,
+      nextVerified,
+      nextSuspended,
+      passwordHash,
+      supabaseUserId,
+      nextRole,
+      nextTotpSecret,
+      nextActive ? 1 : Number(existing.onboarding_completed || 0),
+      now,
+      existing.id
+    );
+
+    db.prepare('INSERT OR IGNORE INTO user_settings (user_id, privacy_json, notifications_json) VALUES (?, ?, ?)').run(
+      existing.id,
+      JSON.stringify(defaultPrivacySettings()),
+      JSON.stringify({ sound: true, vibration: true, preview_text: true, quiet_hours: false })
+    );
+
+    return db.prepare('SELECT * FROM users WHERE id = ?').get(existing.id) as Record<string, unknown>;
+  }
+
+  if (!profile.phoneE164) {
+    throw new Error('Supabase account has no usable phone number for a local profile');
+  }
+
+  const userId = newId('usr');
+  const username = localUsernameForSupabaseProfile(profile);
+  const publicKey = `pub_ed25519_${crypto.randomBytes(8).toString('hex')}`;
+  const totpSecret = accountStatus === 'pending_verification' ? generateTotpSecret() : null;
+  const role = profile.role === 'admin' || profile.role === 'moderator' ? profile.role : 'user';
+  const countryCode = dialCodeForPhone(profile.phoneE164);
+
+  db.prepare(`
+    INSERT INTO users (
+      id, phone_e164, country_code, username, display_name, bio, status_text, presence_status,
+      role, account_status, password_hash, failed_login_attempts, recovery_codes_hash_json,
+      verified, suspended, totp_secret, totp_enabled, public_key, onboarding_completed,
+      supabase_user_id, created_at, last_login_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, 'Available', 'available', ?, ?, ?, 0, '[]', ?, ?, ?, 0, ?, ?, ?, ?, ?)
+  `).run(
+    userId,
+    profile.phoneE164,
+    countryCode,
+    username,
+    profile.displayName || username,
+    profile.bio || '',
+    role,
+    accountStatus,
+    passwordHash,
+    active ? 1 : 0,
+    suspended,
+    totpSecret,
+    publicKey,
+    active ? 1 : 0,
+    supabaseUserId,
+    now,
+    now
+  );
+
+  db.prepare('INSERT INTO user_settings (user_id, privacy_json, notifications_json) VALUES (?, ?, ?)').run(
+    userId,
+    JSON.stringify(defaultPrivacySettings()),
+    JSON.stringify({ sound: true, vibration: true, preview_text: true, quiet_hours: false })
+  );
+
+  return db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as Record<string, unknown>;
 }
 
 function issueSessionAndTokens(
@@ -676,11 +851,68 @@ app.post('/api/auth/login', async (req, res) => {
     return;
   }
 
-  const userRow = findUserByIdentifier(String(identifier));
+  const parsedIdentifier = parseLoginIdentifier(String(identifier));
+  const supabaseConfigured = isSupabaseConfigured(process.env);
+  let userRow = findUserByIdentifier(String(identifier));
+  let supabaseAuthVerified = false;
+  let supabaseLookup: Awaited<ReturnType<typeof authenticateSupabaseAccount>> | null = null;
+
+  const verifySupabaseCredentials = async (
+    identity?: {
+      phoneE164?: string | null;
+      phoneDigits?: string | null;
+      usernameLower?: string | null;
+      preferPhone?: boolean;
+    }
+  ) => {
+    if (!supabaseConfigured) return null;
+    if (!supabaseLookup) {
+      const subject = identity || {
+        phoneE164: parsedIdentifier.phoneE164,
+        phoneDigits: parsedIdentifier.phoneDigits,
+        usernameLower: parsedIdentifier.usernameLower,
+        preferPhone: parsedIdentifier.explicitPhone,
+      };
+      supabaseLookup = await authenticateSupabaseAccount(subject, String(password));
+    }
+    return supabaseLookup;
+  };
+
+  // Local SQLite is an ephemeral cache on Render. When an account exists only
+  // in Supabase (or local data was reset by a redeploy), authenticate against
+  // Supabase Auth and rebuild the local row before issuing a session.
   if (!userRow) {
-    logAuthEvent(null, String(identifier).slice(0, 32), 'login_unknown_account', ip, 25);
-    res.status(401).json({ error: 'Invalid phone/username or password.' });
-    return;
+    const supaLogin = await verifySupabaseCredentials();
+    if (supaLogin?.found && supaLogin.verified && supaLogin.profile) {
+      try {
+        userRow = ensureLocalUserFromSupabase(
+          supaLogin.profile,
+          supaLogin.supabaseUserId || supaLogin.profile.id,
+          String(password)
+        );
+        supabaseAuthVerified = true;
+      } catch (err) {
+        logAuthEvent(null, String(identifier).slice(0, 32), 'login_local_rehydrate_failed', ip, 10, {
+          error: (err as Error).message.slice(0, 160),
+        });
+        res.status(503).json({ error: 'Sign-in could not restore the local account. Try again shortly.' });
+        return;
+      }
+    } else if (supaLogin?.unavailable) {
+      logAuthEvent(null, String(identifier).slice(0, 32), 'login_supabase_unavailable', ip, 10);
+      res.status(503).json({
+        error: 'Sign-in is temporarily unavailable while the identity provider cannot be reached. Try again shortly.',
+      });
+      return;
+    } else if (supaLogin?.found) {
+      logAuthEvent(null, String(identifier).slice(0, 32), 'login_supabase_password_failed', ip, 35);
+      res.status(401).json({ error: 'Invalid phone/username or password.' });
+      return;
+    } else {
+      logAuthEvent(null, String(identifier).slice(0, 32), 'login_unknown_account', ip, 25);
+      res.status(401).json({ error: 'Invalid phone/username or password.' });
+      return;
+    }
   }
 
   if (userRow.locked_until && new Date(String(userRow.locked_until)).getTime() > Date.now()) {
@@ -689,7 +921,34 @@ app.post('/api/auth/login', async (req, res) => {
     return;
   }
 
-  if (!userRow.password_hash || !verifyPassword(String(password), String(userRow.password_hash))) {
+  let passwordValid = Boolean(userRow.password_hash) && verifyPassword(String(password), String(userRow.password_hash));
+
+  // If the local hash is missing or stale, Supabase Auth is the fallback
+  // verifier. This also repairs accounts whose supabase_user_id was absent or
+  // pointed at an old Auth user.
+  if (!passwordValid) {
+    const supaLogin = await verifySupabaseCredentials({
+      phoneE164: userRow.phone_e164 ? String(userRow.phone_e164) : null,
+      phoneDigits: userRow.phone_e164 ? String(userRow.phone_e164).replace(/\D/g, '') : null,
+      usernameLower: userRow.username ? String(userRow.username).toLowerCase() : null,
+      preferPhone: Boolean(userRow.phone_e164),
+    });
+    if (supaLogin?.found && supaLogin.verified && supaLogin.profile) {
+      try {
+        userRow = ensureLocalUserFromSupabase(
+          supaLogin.profile,
+          supaLogin.supabaseUserId || supaLogin.profile.id,
+          String(password)
+        );
+        passwordValid = true;
+        supabaseAuthVerified = true;
+      } catch {
+        passwordValid = false;
+      }
+    }
+  }
+
+  if (!passwordValid) {
     const nextAttempts = Number(userRow.failed_login_attempts || 0) + 1;
     const lockedUntil = nextAttempts >= 5 ? new Date(Date.now() + 15 * 60_000).toISOString() : null;
     db.prepare('UPDATE users SET failed_login_attempts = ?, locked_until = ? WHERE id = ?').run(nextAttempts, lockedUntil, userRow.id);
@@ -700,6 +959,29 @@ app.post('/api/auth/login', async (req, res) => {
         : `Invalid phone/username or password. ${Math.max(0, 5 - nextAttempts)} attempts remaining before lockout.`,
     });
     return;
+  }
+
+  // A locally valid password is still checked against Supabase when available
+  // so a stale or missing supabase_user_id is repaired on successful sign-in.
+  if (!supabaseAuthVerified && supabaseConfigured) {
+    const supaLogin = await verifySupabaseCredentials({
+      phoneE164: userRow.phone_e164 ? String(userRow.phone_e164) : null,
+      phoneDigits: userRow.phone_e164 ? String(userRow.phone_e164).replace(/\D/g, '') : null,
+      usernameLower: userRow.username ? String(userRow.username).toLowerCase() : null,
+      preferPhone: Boolean(userRow.phone_e164),
+    });
+    if (supaLogin?.found && supaLogin.verified && supaLogin.profile) {
+      try {
+        userRow = ensureLocalUserFromSupabase(
+          supaLogin.profile,
+          supaLogin.supabaseUserId || supaLogin.profile.id,
+          String(password)
+        );
+        supabaseAuthVerified = true;
+      } catch {
+        // Local credentials remain authoritative; keep the local account usable.
+      }
+    }
   }
 
   db.prepare('UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE id = ?').run(userRow.id);
@@ -764,11 +1046,6 @@ app.post('/api/auth/login', async (req, res) => {
   const now = new Date().toISOString();
   db.prepare('UPDATE users SET last_login_at = ?, presence_status = ? WHERE id = ?').run(now, 'available', userRow.id);
   const updatedUser = db.prepare('SELECT * FROM users WHERE id = ?').get(userRow.id) as Record<string, unknown>;
-  let supabaseAuthVerified = false;
-  if (updatedUser.supabase_user_id && isSupabaseConfigured(process.env)) {
-    const supaLogin = await verifySupabasePasswordAuth(String(updatedUser.phone_e164), String(password));
-    supabaseAuthVerified = supaLogin.ok;
-  }
   const { accessToken, sessionId } = issueSessionAndTokens(res, updatedUser, deviceName, deviceOs, ip);
   logAuthEvent(String(userRow.id), String(userRow.phone_e164), 'login_success', ip, 0, {
     sessionId,
@@ -1094,8 +1371,8 @@ app.get('/api/auth/username-available', async (req, res) => {
   const authHeader = req.headers.authorization;
   const currentUserId = authHeader?.startsWith('Bearer ') ? verifyAccessToken(authHeader.slice(7).trim())?.sub : undefined;
   const existing = currentUserId
-    ? db.prepare('SELECT id FROM users WHERE username = ? AND id != ?').get(validation.normalized, currentUserId)
-    : db.prepare('SELECT id FROM users WHERE username = ?').get(validation.normalized);
+    ? db.prepare('SELECT id FROM users WHERE lower(username) = ? AND id != ?').get(validation.normalized, currentUserId)
+    : db.prepare('SELECT id FROM users WHERE lower(username) = ?').get(validation.normalized);
 
   if (existing) {
     res.json({ available: false, normalized: validation.normalized });
@@ -3073,6 +3350,10 @@ app.get('/api/diagnostics/health', (_req, res) => {
       supabaseCloud: isSupabaseConfigured(process.env),
       clamavDaemon: Boolean(process.env.CLAMAV_HOST?.trim()),
       androidToolchain: false,
+    },
+    authFlow: {
+      supabaseAccountFallback: true,
+      identifierNormalization: true,
     },
     timestamp: new Date().toISOString(),
   });
