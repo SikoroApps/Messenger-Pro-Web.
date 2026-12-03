@@ -3355,6 +3355,7 @@ app.get('/api/diagnostics/health', (_req, res) => {
       supabaseAccountFallback: true,
       identifierNormalization: true,
     },
+    commit: process.env.RENDER_GIT_COMMIT?.slice(0, 12) || null,
     timestamp: new Date().toISOString(),
   });
 });
