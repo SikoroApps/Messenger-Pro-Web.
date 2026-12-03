@@ -17,10 +17,8 @@ jobs:
     timeout-minutes: 30
     env:
       SESSION_SECRET: ci-only-session-secret-not-for-production
-      DATA_DIR: ${{ runner.temp }}/messenger-data
       APP_URL: http://localhost:3100
       SMOKE_PORT: '3100'
-      NODE_ENV: production
     steps:
       - uses: actions/checkout@v4
 
