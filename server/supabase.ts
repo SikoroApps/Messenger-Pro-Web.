@@ -946,7 +946,8 @@ export async function registerPendingSupabaseAccount(
         body: JSON.stringify({
           id: supabaseUserId,
           username: params.username,
-          username_lower: params.username.toLowerCase(),
+          // username_lower is GENERATED ALWAYS AS (lower(username)) in Postgres.
+          // Writing it explicitly makes PostgREST reject the upsert with HTTP 400.
           display_name: params.displayName,
           phone: params.phoneE164,
           bio: params.bio || '',
@@ -1018,7 +1019,7 @@ export async function activateSupabaseAccount(
       },
       body: JSON.stringify({
         username: params.username,
-        username_lower: params.username.toLowerCase(),
+        // Do not write username_lower: Postgres generates it from username.
         display_name: params.displayName,
         phone: params.phoneE164,
         status: 'ACTIVE',
@@ -1052,8 +1053,8 @@ export async function syncSupabaseProfileUpdate(
       display_name: params.displayName,
     };
     if (params.username) {
+      // username_lower is a generated column and must not be written directly.
       patch.username = params.username;
-      patch.username_lower = params.username.toLowerCase();
     }
     if (params.bio !== undefined) patch.bio = params.bio;
     if (params.status !== undefined) patch.status = params.status;

@@ -53,6 +53,7 @@ import {
   mapSupabaseAccountStatus,
   probeSupabaseHealth,
   registerPendingSupabaseAccount,
+  syncSupabaseProfileUpdate,
 } from '../../server/supabase';
 
 test('Phone validation accepts valid US and UK numbers and rejects invalid formats', () => {
@@ -504,6 +505,7 @@ test('Supabase-only accounts sign in by @username, case, and phone; pending stay
     ['+14155550114', { id: 'uuid-dana', password: 'Correct#Pass123', confirmed: true }],
   ]);
   let capturedProfileUpsert: Record<string, unknown> | null = null;
+  let capturedProfilePatch: Record<string, unknown> | null = null;
   let capturedAuthCreate: Record<string, unknown> | null = null;
 
   const readBody = (req: http.IncomingMessage) =>
@@ -595,9 +597,23 @@ test('Supabase-only accounts sign in by @username, case, and phone; pending stay
       return;
     }
 
-    if (req.method === 'POST' && url.pathname === '/rest/v1/profiles') {
-      capturedProfileUpsert = await readBody(req);
-      send(201, [capturedProfileUpsert]);
+    if ((req.method === 'POST' || req.method === 'PATCH') && url.pathname === '/rest/v1/profiles') {
+      const body = await readBody(req);
+      if (Object.prototype.hasOwnProperty.call(body, 'username_lower')) {
+        send(400, {
+          code: '428C9',
+          message:
+            'Column "username_lower" is a generated column; cannot insert a non-DEFAULT value into column "username_lower".',
+        });
+        return;
+      }
+      if (req.method === 'POST') {
+        capturedProfileUpsert = body;
+        send(201, [body]);
+      } else {
+        capturedProfilePatch = body;
+        send(200, [body]);
+      }
       return;
     }
 
@@ -675,9 +691,25 @@ test('Supabase-only accounts sign in by @username, case, and phone; pending stay
       env
     );
     assert.equal(registered.synced, true);
-    assert.equal((capturedProfileUpsert as Record<string, unknown> | null)?.username_lower, 'test_user');
+    const profileUpsert = capturedProfileUpsert as Record<string, unknown> | null;
+    assert.equal(profileUpsert?.username, 'Test_User');
+    assert.equal(Object.prototype.hasOwnProperty.call(profileUpsert || {}, 'username_lower'), false);
     const createdAuth = capturedAuthCreate as { user_metadata?: Record<string, unknown> } | null;
     assert.equal(createdAuth?.user_metadata?.username_lower, 'test_user');
+
+    const updated = await syncSupabaseProfileUpdate(
+      {
+        supabaseUserId: 'uuid-alice',
+        username: 'Alice_Renamed',
+        displayName: 'Alice Renamed',
+        bio: 'Updated bio',
+      },
+      env
+    );
+    assert.equal(updated.synced, true);
+    const profilePatch = capturedProfilePatch as Record<string, unknown> | null;
+    assert.equal(profilePatch?.username, 'Alice_Renamed');
+    assert.equal(Object.prototype.hasOwnProperty.call(profilePatch || {}, 'username_lower'), false);
   } finally {
     await new Promise<void>((resolve, reject) => mockServer.close((err) => (err ? reject(err) : resolve())));
   }
