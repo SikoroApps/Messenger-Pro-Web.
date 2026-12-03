@@ -99,6 +99,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     loadSecurityAndData();
   }, []);
 
+  // A new trusted-device request is pushed over the WebSocket. App.tsx relays
+  // it as a DOM event so the Devices tab refreshes without a manual reload.
+  useEffect(() => {
+    const handler = () => {
+      loadSecurityAndData();
+    };
+    window.addEventListener('mp:device-approval', handler);
+    return () => window.removeEventListener('mp:device-approval', handler);
+  }, []);
+
   const saveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);

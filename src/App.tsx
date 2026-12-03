@@ -231,6 +231,7 @@ export default function App() {
           }
         } else if (event === 'device:approval_request') {
           refreshData();
+          window.dispatchEvent(new CustomEvent('mp:device-approval'));
         }
       },
       setWsConnected
