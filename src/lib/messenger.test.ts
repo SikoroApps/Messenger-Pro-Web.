@@ -990,3 +990,54 @@ test('Passwordless Supabase sync never writes the generated profiles.username_lo
   assert.doesNotMatch(fn, /username_lower\s*:/);
   assert.match(fn, /username_lower is GENERATED ALWAYS/);
 });
+
+test('Eswatini (+268) phone numbers register and validate like every other country', () => {
+  const sz = validatePhoneNumber('+268', '7612 3456');
+  assert.equal(sz.valid, true);
+  assert.equal(sz.e164, '+26876123456');
+  assert.equal(validatePhoneNumber('+268', '761234').valid, false);
+  assert.equal(parseLoginIdentifier('+268 7612 3456').phoneE164, '+26876123456');
+});
+
+test('New phone/passkey accounts are active, unverified, and issued a trusted session', () => {
+  const server = repoFile('server.ts');
+  const start = server.indexOf("app.post('/api/auth/registration/verify'");
+  const end = server.indexOf("app.post('/api/auth/login/options'", start);
+  const registration = server.slice(start, end);
+  assert.match(registration, /INSERT INTO users/);
+  assert.match(registration, /'active'/);
+  assert.match(registration, /'unverified'/);
+  assert.match(registration, /'none'/);
+  assert.match(registration, /INSERT INTO webauthn_credentials/);
+  assert.match(registration, /issueSessionAndTokens/);
+  assert.equal(registration.includes('totpSecret'), false);
+  assert.doesNotMatch(registration, /password_hash/);
+
+  const db = repoFile('server/db.ts');
+  assert.match(db, /phone_e164 TEXT NOT NULL UNIQUE/);
+});
+
+test('Session issuance marks new devices trusted and bind access tokens to the session', () => {
+  const server = repoFile('server.ts');
+  const issueStart = server.indexOf('function issueSessionAndTokens');
+  const issueEnd = server.indexOf('function generateInternalUsername', issueStart);
+  const issue = server.slice(issueStart, issueEnd);
+  assert.match(issue, /INSERT INTO sessions/);
+  assert.match(issue, /expires_at, created_at\)\s*VALUES \(\?, \?, \?, \?, \?, \?, 1, \?, \?\)/);
+  assert.match(issue, /signAccessToken\(\{ sub: String\(userRow\.id\), sid: sessionId/);
+  assert.match(issue, /refresh_token_hash/);
+
+  const consumeStart = server.indexOf("app.post('/api/auth/device-approvals/:id/consume'");
+  const consumeEnd = server.indexOf("app.get('/api/auth/device-approvals'", consumeStart);
+  const consume = server.slice(consumeStart, consumeEnd);
+  assert.match(consume, /consumeApproval/);
+  assert.match(consume, /UPDATE device_approvals SET status = 'consumed'/);
+  assert.match(consume, /issueSessionAndTokens/);
+
+  const passkeyStart = server.indexOf("app.post('/api/auth/login/passkey'");
+  const passkeyEnd = server.indexOf("app.post('/api/auth/recovery/options'", passkeyStart);
+  const passkey = server.slice(passkeyStart, passkeyEnd);
+  assert.match(passkey, /consumeAuthChallenge/);
+  assert.match(passkey, /UPDATE webauthn_credentials SET sign_count/);
+  assert.match(passkey, /issueSessionAndTokens/);
+});
