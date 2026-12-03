@@ -1,3 +1,5 @@
+import crypto from 'node:crypto';
+
 export interface SupabaseStatus {
   configured: boolean;
   serviceRoleConfigured: boolean;
@@ -851,6 +853,103 @@ async function findSupabaseAuthUserByPhone(
     if (users.length < 100) break;
   }
   return null;
+}
+
+/**
+ * Passwordless Supabase sync for the phone + passkey/device-approval flow.
+ *
+ * Supabase Auth still needs *some* credential to create an auth.users row, but
+ * the value below is a server-generated high-entropy secret that is never
+ * shown to, chosen by, or used by the person. The application authenticates
+ * with WebAuthn passkeys or trusted-device approval, not this value. The phone
+ * is intentionally left unconfirmed because no SMS/telecom proof is performed.
+ */
+export async function syncPasswordlessSupabaseAccount(
+  params: {
+    localUserId: string;
+    phoneE164: string;
+    username: string;
+    displayName: string;
+    bio?: string;
+  },
+  env: Record<string, string | undefined> = process.env
+): Promise<{ synced: boolean; supabaseUserId?: string; profileStatus?: string; error?: string }> {
+  const cfg = getServiceConfig(env);
+  if (!cfg) {
+    return { synced: false, error: 'Supabase service role not configured' };
+  }
+
+  try {
+    let supabaseUserId: string | undefined;
+    const createRes = await fetch(`${cfg.url}/auth/v1/admin/users`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: cfg.serviceKey,
+        Authorization: `Bearer ${cfg.serviceKey}`,
+      },
+      body: JSON.stringify({
+        phone: params.phoneE164,
+        password: crypto.randomBytes(32).toString('base64url'),
+        phone_confirm: false,
+        user_metadata: {
+          username: params.username,
+          display_name: params.displayName,
+          account_status: 'active',
+          auth_method: 'passkey_or_trusted_device',
+          phone_verification_status: 'unverified',
+          local_user_id: params.localUserId,
+        },
+      }),
+    });
+
+    if (createRes.ok) {
+      const created = (await createRes.json()) as { id?: string };
+      supabaseUserId = created.id;
+    } else {
+      const existingAuth = await findSupabaseAuthUserByPhone(params.phoneE164, cfg);
+      if (!existingAuth) {
+        const errText = await createRes.text().catch(() => '');
+        return { synced: false, error: `Supabase Auth user creation failed (${createRes.status}): ${errText.slice(0, 160)}` };
+      }
+      supabaseUserId = existingAuth.id;
+    }
+
+    if (!supabaseUserId) {
+      return { synced: false, error: 'Supabase Auth user ID missing after creation' };
+    }
+
+    const profRes = await fetch(`${cfg.url}/rest/v1/profiles?on_conflict=id`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: cfg.serviceKey,
+        Authorization: `Bearer ${cfg.serviceKey}`,
+        Prefer: 'resolution=merge-duplicates,return=representation',
+      },
+      body: JSON.stringify({
+        id: supabaseUserId,
+        username: params.username,
+        // username_lower is GENERATED ALWAYS AS (lower(username)). Writing it
+        // makes PostgREST reject the request, so it is deliberately omitted.
+        display_name: params.displayName,
+        phone: params.phoneE164,
+        bio: params.bio || '',
+        status: 'ACTIVE',
+      }),
+    });
+    if (!profRes.ok) {
+      return {
+        synced: false,
+        supabaseUserId,
+        error: `profiles upsert HTTP ${profRes.status}: ${(await profRes.text().catch(() => '')).slice(0, 160)}`,
+      };
+    }
+
+    return { synced: true, supabaseUserId, profileStatus: 'ACTIVE' };
+  } catch (err) {
+    return { synced: false, error: (err as Error).message };
+  }
 }
 
 export async function registerPendingSupabaseAccount(

@@ -1,25 +1,24 @@
-// Supabase Edge Function: Phone-only SMS OTP verification bridge
-// Deploy with: supabase functions deploy otp-dispatch
+// Supabase Edge Function: retired SMS OTP bridge.
+//
+// Messenger Pro no longer sends SMS OTPs or uses Supabase's phone OTP flow.
+// Phone numbers are account identifiers only and remain unverified unless a
+// real carrier integration is explicitly added. Sign-in uses WebAuthn passkeys
+// or approval from an already signed-in trusted device.
+//
+// This function is intentionally left as a hard 410 so old clients cannot
+// accidentally trigger paid SMS delivery after deployment.
 import { serve } from "https://deno.land/std@0.208.0/http/server.ts";
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
-serve(async (req: Request) => {
-  if (req.method !== "POST") {
-    return new Response(JSON.stringify({ error: "Method not allowed" }), { status: 405 });
-  }
-  const { phone } = await req.json();
-  if (typeof phone !== "string" || !/^\+[1-9]\d{6,14}$/.test(phone)) {
-    return new Response(JSON.stringify({ error: "Invalid E.164 phone number" }), { status: 400 });
-  }
-  const supabase = createClient(
-    Deno.env.get("SUPABASE_URL") ?? "",
-    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "",
+serve((_req: Request) => {
+  return new Response(
+    JSON.stringify({
+      error:
+        "SMS OTP dispatch is retired. Messenger Pro uses passkeys and trusted-device approval; no SMS is sent and phone numbers remain unverified identifiers.",
+      code: "sms_otp_retired",
+    }),
+    {
+      status: 410,
+      headers: { "Content-Type": "application/json" },
+    },
   );
-  const { error } = await supabase.auth.signInWithOtp({ phone });
-  if (error) {
-    return new Response(JSON.stringify({ error: error.message }), { status: 400 });
-  }
-  return new Response(JSON.stringify({ ok: true, phone }), {
-    headers: { "Content-Type": "application/json" },
-  });
 });

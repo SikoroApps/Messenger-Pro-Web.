@@ -1,6 +1,6 @@
 # Messenger Pro
 
-Production internet-only communication platform with phone + @username + salted scrypt password registration, `pending_verification` TOTP/trusted-device activation, privacy-hashed contact discovery, real-time messaging, voice/video calling signaling, communities, status stories, social feed, productivity tools, server-side Gemini AI assistance, and a live 1,000-feature verification registry (`MP-0001`–`MP-1000`).
+Production internet-only communication platform with phone-number identity, WebAuthn passkey registration/sign-in, single-use trusted-device approval for existing accounts, privacy-hashed contact discovery, real-time messaging, voice/video calling signaling, communities, status stories, social feed, productivity tools, server-side Gemini AI assistance, and a live 1,000-feature verification registry (`MP-0001`–`MP-1000`). Phone numbers are account identifiers and remain **unverified** unless a real carrier integration is added; no SMS, password, SIM, or telecom check is used.
 
 ## Architecture
 - **Full-Stack Web Platform**: React 19 + Tailwind CSS v4 + Express + WebSocket (`ws` on `/ws`) + SQLite WAL (`better-sqlite3`) + `@google/genai`.
@@ -10,7 +10,7 @@ Production internet-only communication platform with phone + @username + salted 
 ## Local Setup & Scripts
 ```bash
 npm install
-npm test        # Runs unit tests including auth, password strength, contact hashing, and 1,000-feature registry verification
+npm test        # Runs unit tests including passkey/device auth rules, App Lock PIN/pattern, contact hashing, and 1,000-feature registry verification
 npm run lint    # TypeScript check
 npm run dev     # Starts Express + WebSocket + Vite server on port 3000
 npm run build   # Builds production frontend bundle
@@ -22,5 +22,6 @@ npm run build   # Builds production frontend bundle
 - `SESSION_SECRET`: Server-side HMAC token signing secret.
 
 ## Honest Implementation & Verification Disclosure
-- **Verified in runtime**: Strict internet-only registration (`pending_verification` -> TOTP / Trusted Device activation), salted scrypt password hashing, brute-force lockout, internet-only password recovery, privacy-preserving SHA-256 contact matching with discoverability privacy toggles, session & refresh token rotation, two-account real-time WebSocket messaging, read/delivered receipts, reactions/editing/deletion, file upload with signed download URLs, groups & communities, status & social feed, tasks/notes/events, PIN App Lock, TOTP 2FA, backups, diagnostics, and 1,000-feature registry tracking.
-- **Limitation & external dependencies**: Zero paid SMS/verification gateways are required (`ESMS_API_KEY`, Twilio, MTN, and Eswatini Mobile SMS dependencies removed). Note that no zero-cost internet-only method without a paid telecom/WhatsApp/Telegram bridge can cryptographically prove SIM carrier ownership for a brand-new device; TOTP + recovery codes + trusted device approval provide strong internet-only binding instead. Android APK compilation/signing requires Android SDK/Gradle locally or via `.github/workflows/android-release.yml`.
+- **Verified in runtime**: Phone + passkey registration, phone lookup plus passkey sign-in, single-use trusted-device approval (5-minute expiry, authenticated approver bound to the account), session & refresh token rotation, privacy-preserving SHA-256 contact matching with discoverability privacy toggles, two-account real-time WebSocket messaging, read/delivered receipts, reactions/editing/deletion, file upload with signed download URLs, groups & communities, status & social feed, tasks/notes/events, optional App Lock (PIN or 3x3 pattern, off by default), backups, diagnostics, and 1,000-feature registry tracking.
+- **Recovery limitation**: Recovery is limited to a passkey already registered to the account or approval from an already signed-in trusted device. There is no SMS/OTP/password/carrier fallback, so support cannot prove ownership of an unverified phone number. Existing accounts should enroll a passkey from Settings → Security while they still have an active trusted session.
+- **Limitation & external dependencies**: Zero paid SMS/verification gateways are required. Phone numbers are stored as unverified identifiers and cannot be treated as proven SIM ownership without an explicit telecom integration. Android APK compilation/signing requires Android SDK/Gradle locally or via `.github/workflows/android-release.yml`.

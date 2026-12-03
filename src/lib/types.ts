@@ -15,9 +15,14 @@ export interface UserProfile {
   role: UserRole;
   account_status: 'pending_verification' | 'active' | 'suspended';
   verified: boolean;
+  phone_verified: boolean;
+  phone_verification_status: 'unverified' | 'verified' | string;
+  phone_verification_method: string;
   suspended: boolean;
   totp_enabled: boolean;
   pin_enabled: boolean;
+  app_lock_enabled: boolean;
+  app_lock_mode: 'pin' | 'pattern' | null;
   public_key: string;
   created_at: string;
   last_login_at: string;

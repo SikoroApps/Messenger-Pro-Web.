@@ -22,6 +22,7 @@ import {
 import { apiFetch } from '../lib/api';
 import { calculateSecurityScore } from '../lib/crypto';
 import { createBrowserPasskey, isWebAuthnSupported } from '../lib/webauthnClient';
+import { PatternPad } from './PatternPad';
 import type { BackupRecord, DeviceApprovalRequest, PresenceStatus, PrivacyScope, SessionInfo, UserProfile, UserSettings } from '../lib/types';
 
 interface SettingsViewProps {
@@ -57,6 +58,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [totpCode, setTotpCode] = useState('');
   const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
   const [pinInput, setPinInput] = useState('');
+  const [appLockMode, setAppLockMode] = useState<'pin' | 'pattern'>((currentUser.app_lock_mode as 'pin' | 'pattern') || 'pin');
+  const [appLockSecret, setAppLockSecret] = useState('');
+  const [appLockCurrentSecret, setAppLockCurrentSecret] = useState('');
   const [passkeys, setPasskeys] = useState<Array<{ id: string; credential_id: string; device_label: string; created_at: string; last_used_at: string | null }>>([]);
   const [passkeyLabel, setPasskeyLabel] = useState('Device Fingerprint / Passkey');
   const [pushStatus, setPushStatus] = useState<{ subscribed: boolean; count: number }>({ subscribed: false, count: 0 });
@@ -130,7 +134,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const securityEval = calculateSecurityScore({
     totpEnabled: currentUser.totp_enabled,
-    appLockEnabled: currentUser.pin_enabled || passkeys.length > 0,
+    appLockEnabled: currentUser.app_lock_enabled || currentUser.pin_enabled || passkeys.length > 0,
     trustedDevicesCount: sessions.length || 1,
     privacyStrictness: settings.privacy.last_seen,
     e2eeVerified: true,
@@ -207,7 +211,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   />
                 </div>
                 <div>
-                  <label htmlFor="set-username" className="block text-xs font-medium mb-1">Username (@handle)</label>
+                  <label htmlFor="set-username" className="block text-xs font-medium mb-1">
+                    Optional public handle (not used to sign in)
+                  </label>
                   <input
                     id="set-username"
                     value={usernameInput}
@@ -215,6 +221,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     placeholder="e.g. elena_vance"
                     className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-sm"
                   />
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                    Sign-in uses your phone number plus a passkey or trusted device. This handle is only a display/profile convenience.
+                  </p>
                 </div>
               </div>
               <div>
@@ -682,40 +691,104 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 )}
               </div>
 
-              {/* App Lock PIN */}
+              {/* App Lock PIN or Pattern (optional, default OFF) */}
               <div className="p-5 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-3">
-                <div className="font-semibold text-sm">App Lock PIN ({currentUser.pin_enabled ? 'Enabled' : 'Off'})</div>
-                <div className="flex gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="font-semibold text-sm">
+                    App Lock ({currentUser.app_lock_enabled || currentUser.pin_enabled ? 'Enabled' : 'Off'})
+                  </div>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">Optional · default off</span>
+                </div>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  App Lock gates the local interface. It does not replace your passkey or trusted-device sign-in. Choose a 4–6 digit PIN or a
+                  4–9 dot pattern; only a salted scrypt hash is stored.
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <select
+                    value={appLockMode}
+                    onChange={(e) => setAppLockMode(e.target.value as 'pin' | 'pattern')}
+                    className="min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+                  >
+                    <option value="pin">PIN</option>
+                    <option value="pattern">Pattern</option>
+                  </select>
+                  {currentUser.app_lock_enabled || currentUser.pin_enabled ? (
+                    <input
+                      type="password"
+                      value={appLockCurrentSecret}
+                      onChange={(e) => setAppLockCurrentSecret(e.target.value)}
+                      placeholder="Current PIN/pattern"
+                      className="flex-1 min-w-[160px] min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-sm"
+                    />
+                  ) : null}
+                </div>
+                {appLockMode === 'pin' ? (
                   <input
                     type="password"
                     inputMode="numeric"
                     maxLength={6}
                     value={pinInput}
                     onChange={(e) => setPinInput(e.target.value.replace(/\D/g, ''))}
-                    placeholder="Set 4-6 digit PIN"
-                    className="flex-1 min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-sm"
+                    placeholder="New 4–6 digit PIN"
+                    className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-sm"
                   />
+                ) : (
+                  <PatternPad value={appLockSecret} onChange={setAppLockSecret} label="New pattern (tap 4–9 unique dots)" />
+                )}
+                <div className="flex gap-2">
                   <button
                     type="button"
                     onClick={async () => {
-                      await apiFetch('/api/auth/pin/set', { method: 'POST', body: JSON.stringify({ pin: pinInput }) });
-                      onUserUpdated({ ...currentUser, pin_enabled: true });
-                      setPinInput('');
-                      setFeedback('App Lock PIN saved.');
+                      setErrorMsg(null);
+                      try {
+                        const body: Record<string, unknown> = {
+                          enabled: true,
+                          mode: appLockMode,
+                          secret: appLockMode === 'pin' ? pinInput : appLockSecret,
+                        };
+                        if (currentUser.app_lock_enabled || currentUser.pin_enabled) {
+                          body.currentSecret = appLockCurrentSecret;
+                        }
+                        const res = await apiFetch<{ enabled: boolean; mode: 'pin' | 'pattern' }>('/api/auth/app-lock/set', {
+                          method: 'POST',
+                          body: JSON.stringify(body),
+                        });
+                        onUserUpdated({
+                          ...currentUser,
+                          app_lock_enabled: res.enabled,
+                          app_lock_mode: res.mode,
+                          pin_enabled: res.enabled,
+                        });
+                        setPinInput('');
+                        setAppLockSecret('');
+                        setAppLockCurrentSecret('');
+                        setFeedback('App Lock saved.');
+                      } catch (err) {
+                        setErrorMsg((err as Error).message);
+                      }
                     }}
-                    className="px-4 bg-blue-600 text-white text-xs font-semibold rounded-xl"
+                    className="min-h-[40px] px-4 bg-blue-600 text-white text-xs font-semibold rounded-xl"
                   >
-                    Save PIN
+                    {currentUser.app_lock_enabled || currentUser.pin_enabled ? 'Update App Lock' : 'Enable App Lock'}
                   </button>
-                  {currentUser.pin_enabled && (
+                  {(currentUser.app_lock_enabled || currentUser.pin_enabled) && (
                     <button
                       type="button"
                       onClick={async () => {
-                        await apiFetch('/api/auth/pin/set', { method: 'POST', body: JSON.stringify({ pin: '' }) });
-                        onUserUpdated({ ...currentUser, pin_enabled: false });
-                        setFeedback('App Lock PIN removed.');
+                        setErrorMsg(null);
+                        try {
+                          await apiFetch('/api/auth/app-lock/set', {
+                            method: 'POST',
+                            body: JSON.stringify({ enabled: false, currentSecret: appLockCurrentSecret }),
+                          });
+                          onUserUpdated({ ...currentUser, app_lock_enabled: false, app_lock_mode: null, pin_enabled: false });
+                          setAppLockCurrentSecret('');
+                          setFeedback('App Lock disabled.');
+                        } catch (err) {
+                          setErrorMsg((err as Error).message);
+                        }
                       }}
-                      className="px-3 border border-slate-200 dark:border-slate-700 text-xs rounded-xl"
+                      className="min-h-[40px] px-3 border border-slate-200 dark:border-slate-700 text-xs rounded-xl"
                     >
                       Disable
                     </button>
@@ -1098,7 +1171,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div className="p-5 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-2 text-sm">
                 <div className="font-semibold">Messenger Pro v{versionInfo?.currentVersion || '1.0.0'}</div>
                 <p className="text-slate-600 dark:text-slate-400">
-                  Internet-only phone + @username + scrypt password authentication with RFC-6238 TOTP binding, WebAuthn biometric passkeys, trusted-device approvals, privacy-hashed contact discovery, WebSocket synchronization, and 1,000 tracked platform capabilities (MP-0001–MP-1000).
+                  Internet-only phone identity with WebAuthn passkeys, single-use trusted-device approvals, optional PIN/pattern App Lock, privacy-hashed contact discovery, WebSocket synchronization, and 1,000 tracked platform capabilities (MP-0001–MP-1000). No SMS, carrier, password, or SIM verification is used.
                 </p>
                 <p className="text-xs font-mono text-slate-500">
                   Support &amp; Security Incident Desk: Inspect live diagnostics and the 1,000-Feature Registry in the Admin &amp; Governance tab.

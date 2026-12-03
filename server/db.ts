@@ -36,11 +36,16 @@ export function initSchema(): void {
       locked_until TEXT,
       recovery_codes_hash_json TEXT NOT NULL DEFAULT '[]',
       verified INTEGER NOT NULL DEFAULT 0,
+      phone_verified INTEGER NOT NULL DEFAULT 0,
+      phone_verification_status TEXT NOT NULL DEFAULT 'unverified',
+      phone_verification_method TEXT NOT NULL DEFAULT 'none',
       suspended INTEGER NOT NULL DEFAULT 0,
       deletion_requested_at TEXT,
       totp_secret TEXT,
       totp_enabled INTEGER NOT NULL DEFAULT 0,
       pin_hash TEXT,
+      app_lock_enabled INTEGER NOT NULL DEFAULT 0,
+      app_lock_mode TEXT,
       public_key TEXT NOT NULL,
       onboarding_completed INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
@@ -58,6 +63,18 @@ export function initSchema(): void {
       ip_addr TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'pending',
       expires_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS auth_challenges (
+      id TEXT PRIMARY KEY,
+      purpose TEXT NOT NULL,
+      challenge TEXT NOT NULL,
+      user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+      phone_e164 TEXT,
+      metadata_json TEXT NOT NULL DEFAULT '{}',
+      expires_at TEXT NOT NULL,
+      consumed_at TEXT,
       created_at TEXT NOT NULL
     );
 
@@ -403,6 +420,7 @@ export function initSchema(): void {
 
     CREATE INDEX IF NOT EXISTS idx_messages_conv_created ON messages(conversation_id, created_at);
     CREATE INDEX IF NOT EXISTS idx_otp_phone ON otp_challenges(phone_e164, created_at);
+    CREATE INDEX IF NOT EXISTS idx_auth_challenges_expiry ON auth_challenges(purpose, expires_at);
     CREATE INDEX IF NOT EXISTS idx_notif_user ON notifications(user_id, created_at);
     CREATE INDEX IF NOT EXISTS idx_device_approvals_user ON device_approvals(user_id, status, created_at);
     CREATE INDEX IF NOT EXISTS idx_webauthn_user ON webauthn_credentials(user_id, created_at);
@@ -438,6 +456,21 @@ export function initSchema(): void {
   }
   if (!colSet.has('supabase_user_id')) {
     db.exec(`ALTER TABLE users ADD COLUMN supabase_user_id TEXT;`);
+  }
+  if (!colSet.has('phone_verified')) {
+    db.exec(`ALTER TABLE users ADD COLUMN phone_verified INTEGER NOT NULL DEFAULT 0;`);
+  }
+  if (!colSet.has('phone_verification_status')) {
+    db.exec(`ALTER TABLE users ADD COLUMN phone_verification_status TEXT NOT NULL DEFAULT 'unverified';`);
+  }
+  if (!colSet.has('phone_verification_method')) {
+    db.exec(`ALTER TABLE users ADD COLUMN phone_verification_method TEXT NOT NULL DEFAULT 'none';`);
+  }
+  if (!colSet.has('app_lock_enabled')) {
+    db.exec(`ALTER TABLE users ADD COLUMN app_lock_enabled INTEGER NOT NULL DEFAULT 0;`);
+  }
+  if (!colSet.has('app_lock_mode')) {
+    db.exec(`ALTER TABLE users ADD COLUMN app_lock_mode TEXT;`);
   }
 
   const attCols = db.prepare(`PRAGMA table_info(attachments)`).all() as Array<{ name: string }>;

@@ -24,9 +24,14 @@ const PHASE_DEFINITIONS: PhaseDefinition[] = [
     defaultStatus: 'VERIFIED',
     platformScope: 'Full-Stack Web + Android Spec',
     mappedIndices: {
-      4: 'Approved internet-only alternative: Carrier SMS OTP replaced by RFC-6238 6-digit TOTP authenticator + Trusted Device WebSocket approval (zero paid SMS gateways; verified via /api/auth/register and /api/auth/activate).',
-      54: 'Approved internet-only alternative: Internet verification dispatch status tracked via /api/auth/verification/retry and auth_audit_logs (internet_totp_and_device_approval).',
-      55: 'Approved internet-only alternative: Verification retry button in AuthFlow.tsx invokes POST /api/auth/verification/retry to refresh activation challenge & trusted-device prompts.',
+      3: 'Retired by design: no SMS OTP delivery. Phone numbers are unverified account identifiers; access is proven by a WebAuthn passkey or trusted-device approval.',
+      4: 'Replaced: no six-digit SMS code. First-time registration verifies a WebAuthn passkey public key via /api/auth/registration/verify.',
+      5: 'Replaced: passkey and trusted-device challenges expire after 5 minutes and are single-use (auth_challenges, device_approvals).',
+      6: 'Replaced: users start a fresh passkey challenge or trusted-device request instead of resending an SMS.',
+      7: 'Replaced: registration, passkey, approval, and consumption endpoints are rate-limited; approval records are single-use.',
+      8: 'Replaced: sign-in verifies a WebAuthn assertion (/api/auth/login/passkey) or an approved trusted-device request (/api/auth/device-approvals/:id/consume).',
+      54: 'Internet-only approval status tracked via /api/auth/device-approvals/:id/status and auth_audit_logs; no SMS dispatch status exists.',
+      55: 'Recovery is limited to a registered passkey or an already signed-in trusted device via /api/auth/recovery/options; no invented verification.',
     },
     items: [
       'Phone registration', 'International country codes', 'Phone number validation', 'SMS OTP delivery', 'Six-digit OTP',

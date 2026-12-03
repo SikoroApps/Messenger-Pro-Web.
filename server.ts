@@ -11,25 +11,37 @@ import { buildIceConfiguration, getSanitizedIceStatus, probeTurnRelay } from './
 import { scanAttachmentBuffer } from './server/scanner';
 import { generateWebAuthnChallenge, verifyWebAuthnAssertion, verifyWebAuthnRegistrationClientData } from './server/webauthn';
 import {
-  activateSupabaseAccount,
-  authenticateSupabaseAccount,
-  checkSupabaseIdentityConflict,
   deleteSupabaseAccount,
   isSupabaseConfigured,
   isSupabaseUsernameTaken,
   mapSupabaseAccountStatus,
   probeSupabaseHealth,
-  registerPendingSupabaseAccount,
-  syncSupabasePasswordReset,
+  syncPasswordlessSupabaseAccount,
   syncSupabaseProfileUpdate,
   type SupabaseLoginProfile,
 } from './server/supabase';
+import {
+  consumeApproval,
+  consumeChallenge,
+  createApprovalRecord,
+  decideApproval,
+  effectiveApprovalStatus,
+  phoneVerificationStatus,
+  PASSKEY_CHALLENGE_TTL_MS,
+  PHONE_VERIFICATION_NOTICE,
+  type ApprovalRecord,
+} from './server/deviceAuth';
+import {
+  hashAppLockSecret,
+  validateAppLockSecret,
+  verifyAppLockSecret,
+  type AppLockMode,
+} from './server/appLock';
 import {
   AuthedRequest,
   generateTotpSecret,
   hashContactPhoneServer,
   hashPassword,
-  hashPin,
   hashSha256,
   logAuthEvent,
   requireAdmin,
@@ -39,8 +51,6 @@ import {
   signScopedToken,
   verifyAccessToken,
   verifyDownloadToken,
-  verifyPassword,
-  verifyPin,
   verifyScopedToken,
   verifyTotpCode,
 } from './server/auth';
@@ -51,7 +61,7 @@ import {
   isAiConfigured,
   runAiTextTask,
 } from './server/ai';
-import { COUNTRY_CODES, parseLoginIdentifier, validatePasswordStrength, validatePhoneNumber, validateUsername } from './src/lib/phone';
+import { COUNTRY_CODES, parseLoginIdentifier, validatePhoneNumber, validateUsername } from './src/lib/phone';
 import { extractHashtags } from './src/lib/crypto';
 import { FEATURE_REGISTRY, PHASE_SUMMARIES } from './src/lib/featureRegistry';
 
@@ -224,9 +234,14 @@ function formatUserRow(row: Record<string, unknown>) {
     role: row.role,
     account_status: (row.account_status as 'pending_verification' | 'active' | 'suspended') || (row.suspended ? 'suspended' : 'active'),
     verified: Boolean(row.verified),
+    phone_verified: Boolean(row.phone_verified),
+    phone_verification_status: String(row.phone_verification_status || 'unverified'),
+    phone_verification_method: String(row.phone_verification_method || 'none'),
     suspended: Boolean(row.suspended),
     totp_enabled: Boolean(row.totp_enabled),
     pin_enabled: Boolean(row.pin_hash),
+    app_lock_enabled: Boolean(row.app_lock_enabled ?? row.pin_hash),
+    app_lock_mode: (row.app_lock_mode as 'pin' | 'pattern' | null) || (row.pin_hash ? 'pin' : null),
     public_key: row.public_key,
     created_at: row.created_at,
     last_login_at: row.last_login_at,
@@ -525,130 +540,260 @@ function issueSessionAndTokens(
   return { accessToken, sessionId };
 }
 
-const VERIFICATION_LIMITATION_NOTICE =
-  'Internet-only mode: no traditional SMS, carrier lookup, or paid OTP gateway is used. Authenticator (TOTP) + recovery codes cryptographically bind your device without telecom fees, while carrier SIM ownership is not independently verified without a paid gateway.';
+function generateInternalUsername(): string {
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    const candidate = `user_${crypto.randomBytes(5).toString('hex')}`;
+    const exists = db.prepare('SELECT 1 FROM users WHERE lower(username) = ?').get(candidate);
+    if (!exists) return candidate;
+  }
+  return `user_${crypto.randomBytes(8).toString('hex')}`;
+}
 
-app.post('/api/auth/register', async (req, res) => {
+function createAuthChallenge(params: {
+  purpose: string;
+  challenge: string;
+  userId?: string | null;
+  phoneE164?: string | null;
+  metadata?: Record<string, unknown>;
+  ttlMs?: number;
+}): { id: string; expiresAt: string } {
+  const id = newId('chl');
+  const now = Date.now();
+  const expiresAt = new Date(now + (params.ttlMs ?? PASSKEY_CHALLENGE_TTL_MS)).toISOString();
+  db.prepare(`
+    INSERT INTO auth_challenges (id, purpose, challenge, user_id, phone_e164, metadata_json, expires_at, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    params.purpose,
+    params.challenge,
+    params.userId || null,
+    params.phoneE164 || null,
+    JSON.stringify(params.metadata || {}),
+    expiresAt,
+    new Date(now).toISOString()
+  );
+  return { id, expiresAt };
+}
+
+function loadAuthChallenge(id: string): Record<string, unknown> | undefined {
+  return db.prepare('SELECT * FROM auth_challenges WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+}
+
+function consumeAuthChallenge(id: string, expectedPurpose: string): { ok: boolean; row?: Record<string, unknown>; error?: string } {
+  const row = loadAuthChallenge(id);
+  const result = consumeChallenge(
+    row
+      ? {
+          id: String(row.id),
+          purpose: String(row.purpose),
+          challenge: String(row.challenge),
+          userId: row.user_id ? String(row.user_id) : null,
+          phoneE164: row.phone_e164 ? String(row.phone_e164) : null,
+          expiresAt: String(row.expires_at),
+          consumedAt: row.consumed_at ? String(row.consumed_at) : null,
+        }
+      : undefined,
+    expectedPurpose
+  );
+  if (!result.ok) return { ok: false, error: result.error };
+  db.prepare('UPDATE auth_challenges SET consumed_at = ? WHERE id = ?').run(result.value!.consumedAt, id);
+  return { ok: true, row };
+}
+
+function activeSessionCount(userId: string): number {
+  return (
+    db.prepare('SELECT COUNT(*) as cnt FROM sessions WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?').get(
+      userId,
+      new Date().toISOString()
+    ) as { cnt: number }
+  ).cnt;
+}
+
+function deviceApprovalRecord(row: Record<string, unknown>): ApprovalRecord {
+  return {
+    id: String(row.id),
+    userId: String(row.user_id),
+    purpose: String(row.purpose),
+    status: String(row.status),
+    expiresAt: String(row.expires_at),
+  };
+}
+
+function canAccountSignIn(userRow: Record<string, unknown>): { ok: boolean; error?: string } {
+  if (userRow.suspended) return { ok: false, error: 'This account has been suspended.' };
+  if (userRow.account_status && userRow.account_status !== 'active') {
+    return { ok: false, error: 'This account is not active. Sign in from an already trusted device to approve access.' };
+  }
+  return { ok: true };
+}
+
+const VERIFICATION_LIMITATION_NOTICE = PHONE_VERIFICATION_NOTICE;
+
+// ---------- PASSWORDLESS PHONE IDENTITY (PASSKEY / TRUSTED DEVICE) ----------
+
+function phoneFromAuthBody(body: Record<string, unknown>): { valid: boolean; e164?: string; error?: string } {
+  const dialCode = String(body.dialCode ?? '+1');
+  const nationalNumber = String(body.nationalNumber ?? '');
+  if (dialCode && nationalNumber) {
+    const check = validatePhoneNumber(dialCode, nationalNumber);
+    return check.valid ? { valid: true, e164: check.e164 } : { valid: false, error: check.error };
+  }
+  const rawPhone = String(body.phoneE164 ?? body.phone ?? body.identifier ?? '').trim();
+  if (!rawPhone) return { valid: false, error: 'Enter your phone number.' };
+  const parsed = parseLoginIdentifier(rawPhone);
+  if (!parsed.phoneE164) return { valid: false, error: 'Enter a phone number with a country code.' };
+  return { valid: true, e164: parsed.phoneE164 };
+}
+
+function accountMethodsFor(userRow: Record<string, unknown>) {
+  const passkeys = db.prepare('SELECT COUNT(*) as cnt FROM webauthn_credentials WHERE user_id = ?').get(userRow.id) as { cnt: number };
+  return {
+    passkey: passkeys.cnt > 0,
+    deviceApproval: activeSessionCount(String(userRow.id)) > 0,
+  };
+}
+
+app.post('/api/auth/registration/options', (req, res) => {
   const ip = req.ip || '127.0.0.1';
-  if (isRateLimited(registerIpBuckets, ip, 12, 10 * 60_000)) {
+  if (isRateLimited(registerIpBuckets, `regopts:${ip}`, 20, 10 * 60_000)) {
     res.status(429).json({ error: 'Too many registration attempts from this network. Try again in 10 minutes.' });
     return;
   }
 
-  const { dialCode = '+1', nationalNumber = '', username = '', displayName = '', password = '', bio = '' } = req.body as {
-    dialCode?: string;
-    nationalNumber?: string;
-    username?: string;
-    displayName?: string;
-    password?: string;
-    bio?: string;
-  };
-
-  const phoneCheck = validatePhoneNumber(String(dialCode), String(nationalNumber));
-  if (!phoneCheck.valid) {
-    res.status(400).json({ error: phoneCheck.error });
-    return;
-  }
-  const userCheck = validateUsername(String(username));
-  if (!userCheck.valid) {
-    res.status(400).json({ error: userCheck.error });
-    return;
-  }
-  const pwCheck = validatePasswordStrength(String(password));
-  if (!pwCheck.valid) {
-    res.status(400).json({ error: pwCheck.error });
+  const phone = phoneFromAuthBody(req.body as Record<string, unknown>);
+  if (!phone.valid || !phone.e164) {
+    res.status(400).json({ error: phone.error || 'Enter a valid phone number.' });
     return;
   }
 
-  const cleanDisplay = String(displayName).trim().slice(0, 64) || `@${userCheck.normalized}`;
-  const cleanBio = String(bio).trim().slice(0, 240);
-  const phoneE164 = phoneCheck.e164;
-  const now = new Date().toISOString();
-
-  const existingByPhone = db.prepare('SELECT * FROM users WHERE phone_e164 = ?').get(phoneE164) as Record<string, unknown> | undefined;
-  const existingByUsername = db.prepare('SELECT id, phone_e164 FROM users WHERE username = ?').get(userCheck.normalized) as
-    | { id: string; phone_e164: string }
-    | undefined;
-
-  if (existingByPhone) {
-    if (existingByPhone.account_status !== 'pending_verification') {
-      res.status(409).json({ error: 'An active account already exists for this phone number. Sign in instead.' });
-      return;
-    }
-    if (!existingByPhone.password_hash || !verifyPassword(String(password), String(existingByPhone.password_hash))) {
-      res.status(409).json({ error: 'A pending account already exists for this phone number. Sign in with your password to finish activation.' });
-      return;
-    }
-    if (!existingByPhone.supabase_user_id && isSupabaseConfigured(process.env)) {
-      const supaResume = await registerPendingSupabaseAccount({
-        localUserId: String(existingByPhone.id),
-        phoneE164,
-        username: String(existingByPhone.username || userCheck.normalized),
-        displayName: String(existingByPhone.display_name || cleanDisplay),
-        bio: String(existingByPhone.bio || cleanBio),
-        password: String(password),
-      });
-      if (supaResume.synced && supaResume.supabaseUserId) {
-        db.prepare('UPDATE users SET supabase_user_id = ? WHERE id = ?').run(supaResume.supabaseUserId, existingByPhone.id);
-      }
-    }
-    const totpSecret = String(existingByPhone.totp_secret || generateTotpSecret());
-    if (!existingByPhone.totp_secret) {
-      db.prepare('UPDATE users SET totp_secret = ? WHERE id = ?').run(totpSecret, existingByPhone.id);
-    }
-    const activationToken = signScopedToken({ sub: String(existingByPhone.id), purpose: 'activate' }, 1800);
-    const otpauthUrl = `otpauth://totp/MessengerPro:${encodeURIComponent(String(existingByPhone.username || phoneE164))}?secret=${totpSecret}&issuer=MessengerPro`;
-    res.json({
-      userId: existingByPhone.id,
-      phoneE164,
-      username: existingByPhone.username,
-      displayName: existingByPhone.display_name,
-      accountStatus: 'pending_verification',
-      supabaseSynced: Boolean(existingByPhone.supabase_user_id || !isSupabaseConfigured(process.env)),
-      activationToken,
-      totpSecret,
-      otpauthUrl,
-      recoveryCodes: [],
-      verificationNotice: VERIFICATION_LIMITATION_NOTICE,
+  const existing = db.prepare('SELECT * FROM users WHERE phone_e164 = ?').get(phone.e164) as Record<string, unknown> | undefined;
+  if (existing) {
+    res.status(409).json({
+      error: 'An account already exists for this phone number. Sign in from a trusted device or with your passkey instead.',
+      existingAccount: true,
+      methods: accountMethodsFor(existing),
     });
     return;
   }
 
-  if (existingByUsername) {
-    res.status(409).json({ error: 'That @username is already taken.' });
-    return;
-  }
-
-  const supaConflict = await checkSupabaseIdentityConflict(phoneE164, userCheck.normalized);
-  if (supaConflict.phoneConflict) {
-    res.status(409).json({ error: 'An active account already exists for this phone number in Supabase. Sign in instead.' });
-    return;
-  }
-  if (supaConflict.usernameConflict) {
-    res.status(409).json({ error: 'That @username is already taken.' });
-    return;
-  }
-
-  const userId = newId('usr');
-  const pubKey = `pub_ed25519_${crypto.randomBytes(8).toString('hex')}`;
-  const totpSecret = generateTotpSecret();
-  const recoveryCodes = Array.from({ length: 6 }, () => {
-    const raw = crypto.randomBytes(4).toString('hex').toUpperCase();
-    return `${raw.slice(0, 4)}-${raw.slice(4, 8)}`;
+  const displayName = String((req.body as Record<string, unknown>).displayName ?? '').trim().slice(0, 64) || phone.e164;
+  const challenge = generateWebAuthnChallenge();
+  const challengeRecord = createAuthChallenge({
+    purpose: 'webauthn_register',
+    challenge,
+    phoneE164: phone.e164,
+    metadata: { displayName },
   });
-  const hashedRecoveryCodes = recoveryCodes.map((c) => hashSha256(c.replace(/-/g, '')));
-  const passwordHash = hashPassword(String(password));
+  const challengeToken = signScopedToken(
+    {
+      purpose: 'webauthn_register',
+      challengeId: challengeRecord.id,
+      challenge,
+      phoneE164: phone.e164,
+      displayName,
+    },
+    600
+  );
+
+  res.json({
+    challenge,
+    challengeToken,
+    rp: { name: 'Messenger Pro' },
+    user: {
+      id: `registration_${crypto.randomBytes(12).toString('hex')}`,
+      name: phone.e164,
+      displayName,
+    },
+    excludeCredentials: [] as string[],
+    phoneE164: phone.e164,
+    phoneVerificationNotice: PHONE_VERIFICATION_NOTICE,
+  });
+});
+
+app.post('/api/auth/registration/verify', async (req, res) => {
+  const ip = req.ip || '127.0.0.1';
+  const {
+    challengeToken,
+    credentialId,
+    publicKeySpkiB64,
+    clientDataJsonB64u,
+    deviceLabel = 'Device passkey',
+    deviceName = 'Web Browser',
+    deviceOs = 'Web',
+  } = req.body as Record<string, unknown>;
+
+  const token = challengeToken ? verifyScopedToken(String(challengeToken), 'webauthn_register') : null;
+  if (!token || !token.challengeId || !token.challenge || !token.phoneE164) {
+    res.status(401).json({ error: 'Registration passkey challenge expired. Start again.' });
+    return;
+  }
+  const challengeRow = loadAuthChallenge(String(token.challengeId));
+  if (!challengeRow || challengeRow.consumed_at || String(challengeRow.expires_at) <= new Date().toISOString()) {
+    res.status(401).json({ error: 'Registration passkey challenge expired or already used. Start again.' });
+    return;
+  }
+  if (String(challengeRow.purpose) !== 'webauthn_register' || String(challengeRow.challenge) !== String(token.challenge)) {
+    res.status(401).json({ error: 'Registration challenge mismatch.' });
+    return;
+  }
+  if (!credentialId || !publicKeySpkiB64 || !clientDataJsonB64u) {
+    res.status(400).json({ error: 'Missing passkey credential fields.' });
+    return;
+  }
+  const clientData = verifyWebAuthnRegistrationClientData({
+    expectedChallenge: String(token.challenge),
+    clientDataJsonB64u: String(clientDataJsonB64u),
+  });
+  if (!clientData.ok) {
+    res.status(400).json({ error: clientData.error || 'Passkey registration verification failed.' });
+    return;
+  }
+  try {
+    crypto.createPublicKey({ key: Buffer.from(String(publicKeySpkiB64), 'base64'), format: 'der', type: 'spki' });
+  } catch {
+    res.status(400).json({ error: 'Invalid passkey public key encoding.' });
+    return;
+  }
+
+  const phoneE164 = String(token.phoneE164);
+  const existing = db.prepare('SELECT * FROM users WHERE phone_e164 = ?').get(phoneE164) as Record<string, unknown> | undefined;
+  if (existing) {
+    res.status(409).json({
+      error: 'An account already exists for this phone number. Sign in instead.',
+      existingAccount: true,
+      methods: accountMethodsFor(existing),
+    });
+    return;
+  }
+  const credentialTaken = db.prepare('SELECT 1 FROM webauthn_credentials WHERE credential_id = ?').get(String(credentialId));
+  if (credentialTaken) {
+    res.status(409).json({ error: 'This passkey is already registered to another account.' });
+    return;
+  }
+
+  const consumed = consumeAuthChallenge(String(token.challengeId), 'webauthn_register');
+  if (!consumed.ok) {
+    res.status(401).json({ error: consumed.error || 'Registration challenge already used.' });
+    return;
+  }
+
+  const username = generateInternalUsername();
+  const displayName = String(token.displayName || phoneE164).slice(0, 64);
+  const now = new Date().toISOString();
+  const userId = newId('usr');
+  const publicKey = `pub_ed25519_${crypto.randomBytes(8).toString('hex')}`;
+  const countryCode = dialCodeForPhone(phoneE164);
 
   let supabaseUserId: string | null = null;
   let supabaseSynced = false;
   if (isSupabaseConfigured(process.env)) {
-    const supaReg = await registerPendingSupabaseAccount({
+    const supaReg = await syncPasswordlessSupabaseAccount({
       localUserId: userId,
       phoneE164,
-      username: userCheck.normalized,
-      displayName: cleanDisplay,
-      bio: cleanBio,
-      password: String(password),
+      username,
+      displayName,
+      bio: '',
     });
     if (!supaReg.synced || !supaReg.supabaseUserId) {
       if (supaReg.supabaseUserId) {
@@ -657,7 +802,7 @@ app.post('/api/auth/register', async (req, res) => {
       const isConflict = /already exists|duplicate|23505/i.test(supaReg.error || '');
       res.status(isConflict ? 409 : 502).json({
         error: isConflict
-          ? supaReg.error || 'Account with this phone or username already exists.'
+          ? supaReg.error || 'An account with this phone number already exists.'
           : supaReg.error || 'Failed to sync registration with production Supabase database.',
       });
       return;
@@ -666,411 +811,287 @@ app.post('/api/auth/register', async (req, res) => {
     supabaseSynced = true;
   }
 
-  db.prepare(`
-    INSERT INTO users (
-      id, phone_e164, country_code, username, display_name, bio, status_text, presence_status,
-      role, account_status, password_hash, failed_login_attempts, recovery_codes_hash_json,
-      verified, totp_secret, totp_enabled, public_key, onboarding_completed, supabase_user_id, created_at, last_login_at
-    )
-    VALUES (?, ?, ?, ?, ?, ?, 'Available', 'available', 'user', 'pending_verification', ?, 0, ?, 0, ?, 0, ?, 1, ?, ?, ?)
-  `).run(
-    userId,
-    phoneE164,
-    String(dialCode),
-    userCheck.normalized,
-    cleanDisplay,
-    cleanBio,
-    passwordHash,
-    JSON.stringify(hashedRecoveryCodes),
-    totpSecret,
-    pubKey,
-    supabaseUserId,
-    now,
-    now
-  );
+  try {
+    db.transaction(() => {
+      db.prepare(`
+        INSERT INTO users (
+          id, phone_e164, country_code, username, display_name, bio, status_text, presence_status,
+          role, account_status, failed_login_attempts, recovery_codes_hash_json,
+          verified, phone_verified, phone_verification_status, phone_verification_method,
+          suspended, totp_enabled, app_lock_enabled, app_lock_mode, public_key,
+          onboarding_completed, supabase_user_id, created_at, last_login_at
+        )
+        VALUES (?, ?, ?, ?, ?, '', 'Available', 'available', 'user', 'active', 0, '[]',
+                0, 0, 'unverified', 'none', 0, 0, 0, NULL, ?, 1, ?, ?, ?)
+      `).run(userId, phoneE164, countryCode, username, displayName, publicKey, supabaseUserId, now, now);
 
-  db.prepare(`INSERT INTO user_settings (user_id, privacy_json, notifications_json) VALUES (?, ?, ?)`).run(
-    userId,
-    JSON.stringify(defaultPrivacySettings()),
-    JSON.stringify({ sound: true, vibration: true, preview_text: true, quiet_hours: false })
-  );
+      db.prepare('INSERT INTO user_settings (user_id, privacy_json, notifications_json) VALUES (?, ?, ?)').run(
+        userId,
+        JSON.stringify(defaultPrivacySettings()),
+        JSON.stringify({ sound: true, vibration: true, preview_text: true, quiet_hours: false })
+      );
 
-  logAuthEvent(userId, phoneE164, 'account_registered_pending', ip, 0, {
-    username: userCheck.normalized,
-    method: 'internet_only_totp_device_binding',
+      db.prepare(`
+        INSERT INTO webauthn_credentials (id, user_id, credential_id, public_key_spki, sign_count, device_label, created_at)
+        VALUES (?, ?, ?, ?, 0, ?, ?)
+      `).run(newId('wa'), userId, String(credentialId), String(publicKeySpkiB64), String(deviceLabel).slice(0, 64), now);
+    })();
+  } catch (err) {
+    if (supabaseUserId) await deleteSupabaseAccount(supabaseUserId).catch(() => undefined);
+    res.status(500).json({ error: `Account creation failed: ${(err as Error).message.slice(0, 160)}` });
+    return;
+  }
+
+  logAuthEvent(userId, phoneE164, 'account_registered_passkey', ip, 0, {
+    method: 'webauthn_passkey',
     supabaseSynced,
+    phone_verification_status: 'unverified',
   });
 
-  const activationToken = signScopedToken({ sub: userId, purpose: 'activate' }, 1800);
-  const otpauthUrl = `otpauth://totp/MessengerPro:${encodeURIComponent(userCheck.normalized)}?secret=${totpSecret}&issuer=MessengerPro`;
+  if (userId !== 'usr_elena_01') {
+    db.prepare(`INSERT OR IGNORE INTO contacts (owner_id, contact_user_id, category, created_at) VALUES (?, 'usr_elena_01', 'Team', ?)`).run(
+      userId,
+      now
+    );
+  }
 
+  const updatedUser = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as Record<string, unknown>;
+  const { accessToken, sessionId } = issueSessionAndTokens(
+    res,
+    updatedUser,
+    String(deviceName).slice(0, 80),
+    String(deviceOs).slice(0, 40),
+    ip
+  );
   res.status(201).json({
-    userId,
-    phoneE164,
-    username: userCheck.normalized,
-    displayName: cleanDisplay,
-    accountStatus: 'pending_verification',
+    accessToken,
+    sessionId,
     supabaseSynced,
-    activationToken,
-    totpSecret,
-    otpauthUrl,
-    recoveryCodes,
-    verificationNotice: VERIFICATION_LIMITATION_NOTICE,
+    user: formatUserRow(updatedUser),
+    settings: getSettingsForUser(userId),
+    phoneVerificationNotice: PHONE_VERIFICATION_NOTICE,
   });
 });
 
-app.post('/api/auth/activate', async (req, res) => {
+app.post('/api/auth/login/options', (req, res) => {
   const ip = req.ip || '127.0.0.1';
-  if (isRateLimited(registerIpBuckets, `activate:${ip}`, 20, 10 * 60_000)) {
-    res.status(429).json({ error: 'Too many activation attempts. Try again in a few minutes.' });
+  if (isRateLimited(registerIpBuckets, `loginopts:${ip}`, 30, 10 * 60_000)) {
+    res.status(429).json({ error: 'Too many sign-in attempts from this network. Try again in 10 minutes.' });
     return;
   }
+  const phone = phoneFromAuthBody(req.body as Record<string, unknown>);
+  if (!phone.valid || !phone.e164) {
+    res.status(400).json({ error: phone.error || 'Enter a valid phone number.' });
+    return;
+  }
+  const userRow = db.prepare('SELECT * FROM users WHERE phone_e164 = ?').get(phone.e164) as Record<string, unknown> | undefined;
+  if (!userRow) {
+    res.json({
+      found: false,
+      methods: { passkey: false, deviceApproval: false },
+      error: 'No account was found for that phone number. Create an account with a passkey first.',
+    });
+    return;
+  }
+  const methods = accountMethodsFor(userRow);
+  const passkeys = db.prepare('SELECT credential_id FROM webauthn_credentials WHERE user_id = ?').all(userRow.id) as Array<{
+    credential_id: string;
+  }>;
+  let challenge = '';
+  let challengeToken = '';
+  if (methods.passkey) {
+    challenge = generateWebAuthnChallenge();
+    const challengeRecord = createAuthChallenge({
+      purpose: 'webauthn_auth',
+      challenge,
+      userId: String(userRow.id),
+      phoneE164: phone.e164,
+    });
+    challengeToken = signScopedToken(
+      { purpose: 'webauthn_auth', challengeId: challengeRecord.id, challenge, userId: userRow.id },
+      600
+    );
+  }
+  res.json({
+    found: true,
+    displayName: userRow.display_name,
+    accountStatus: userRow.account_status,
+    phoneVerificationStatus: userRow.phone_verification_status || 'unverified',
+    methods,
+    challenge: challenge || undefined,
+    challengeToken: challengeToken || undefined,
+    allowCredentials: passkeys.map((c) => c.credential_id),
+    limitationNotice: methods.deviceApproval
+      ? 'Approve on an already signed-in trusted device. This request expires in 5 minutes and can be used once.'
+      : 'No trusted device is currently signed in. Use a registered passkey, or recover from a trusted device or passkey you already control.',
+  });
+});
+
+app.post('/api/auth/login/passkey', (req, res) => {
+  const ip = req.ip || '127.0.0.1';
   const {
-    activationToken,
-    method = 'totp',
-    totpCode,
-    approvalId,
-    pollToken,
+    challengeToken,
+    credentialId,
+    clientDataJsonB64u,
+    authenticatorDataB64u,
+    signatureB64u,
     deviceName = 'Web Browser',
     deviceOs = 'Web',
-  } = req.body as {
-    activationToken?: string;
-    method?: 'totp' | 'trusted_device';
-    totpCode?: string;
-    approvalId?: string;
-    pollToken?: string;
-    deviceName?: string;
-    deviceOs?: string;
-  };
+  } = req.body as Record<string, unknown>;
 
-  const tokenPayload = activationToken ? verifyScopedToken(activationToken, 'activate') : null;
-  if (!tokenPayload || !tokenPayload.sub) {
-    res.status(401).json({ error: 'Activation session expired. Sign in with your phone and password to resume activation.' });
+  const token = challengeToken ? verifyScopedToken(String(challengeToken), 'webauthn_auth') : null;
+  if (!token || !token.challengeId || !token.challenge || !token.userId) {
+    res.status(401).json({ error: 'Passkey sign-in challenge expired. Start again.' });
+    return;
+  }
+  const challengeRow = loadAuthChallenge(String(token.challengeId));
+  if (!challengeRow || challengeRow.consumed_at || String(challengeRow.expires_at) <= new Date().toISOString()) {
+    res.status(401).json({ error: 'Passkey sign-in challenge expired or already used.' });
+    return;
+  }
+  if (
+    String(challengeRow.purpose) !== 'webauthn_auth' ||
+    String(challengeRow.challenge) !== String(token.challenge) ||
+    String(challengeRow.user_id) !== String(token.userId)
+  ) {
+    res.status(401).json({ error: 'Passkey challenge mismatch.' });
     return;
   }
 
-  const userRow = db.prepare('SELECT * FROM users WHERE id = ?').get(String(tokenPayload.sub)) as Record<string, unknown> | undefined;
+  const userRow = db.prepare('SELECT * FROM users WHERE id = ?').get(String(token.userId)) as Record<string, unknown> | undefined;
   if (!userRow) {
     res.status(404).json({ error: 'Account not found.' });
     return;
   }
-  if (userRow.suspended) {
-    res.status(403).json({ error: 'This account has been suspended.' });
+  const signInCheck = canAccountSignIn(userRow);
+  if (!signInCheck.ok) {
+    res.status(403).json({ error: signInCheck.error });
     return;
   }
-
-  let totpEnabledNext = Number(userRow.totp_enabled || 0);
-  if (method === 'trusted_device') {
-    const pollPayload = pollToken ? verifyScopedToken(pollToken, 'poll_approval') : null;
-    if (!approvalId || !pollPayload || pollPayload.approvalId !== approvalId) {
-      res.status(401).json({ error: 'Invalid trusted-device approval token.' });
-      return;
-    }
-    const approval = db.prepare('SELECT * FROM device_approvals WHERE id = ? AND user_id = ? AND purpose = ?').get(approvalId, userRow.id, 'activate') as
-      | { id: string; status: string; expires_at: string }
-      | undefined;
-    if (!approval || approval.status !== 'approved' || new Date(approval.expires_at).getTime() < Date.now()) {
-      res.status(401).json({ error: 'Trusted device approval has not been granted or has expired.' });
-      return;
-    }
-    db.prepare(`UPDATE device_approvals SET status = 'consumed' WHERE id = ?`).run(approvalId);
-  } else {
-    if (!userRow.totp_secret || !verifyTotpCode(String(userRow.totp_secret), String(totpCode ?? ''))) {
-      logAuthEvent(String(userRow.id), String(userRow.phone_e164), 'activation_totp_failed', ip, 30);
-      res.status(401).json({ error: 'Invalid 6-digit authenticator code. Verify the secret in your authenticator app and try again.' });
-      return;
-    }
-    totpEnabledNext = 1;
+  const cred = db
+    .prepare('SELECT * FROM webauthn_credentials WHERE credential_id = ? AND user_id = ?')
+    .get(String(credentialId ?? ''), String(userRow.id)) as
+    | { id: string; public_key_spki: string; sign_count: number }
+    | undefined;
+  if (!cred) {
+    res.status(404).json({ error: 'This passkey is not registered to that account.' });
+    return;
   }
-
-  const now = new Date().toISOString();
-  let supabaseSynced = false;
-  let nextSupabaseId = userRow.supabase_user_id ? String(userRow.supabase_user_id) : null;
-  if (isSupabaseConfigured(process.env)) {
-    const supaAct = await activateSupabaseAccount({
-      supabaseUserId: nextSupabaseId,
-      phoneE164: String(userRow.phone_e164),
-      username: String(userRow.username || ''),
-      displayName: String(userRow.display_name || ''),
-    });
-    supabaseSynced = supaAct.synced;
-    if (supaAct.supabaseUserId) nextSupabaseId = supaAct.supabaseUserId;
-  }
-
-  db.prepare(`
-    UPDATE users
-    SET account_status = 'active', verified = 1, totp_enabled = ?, onboarding_completed = 1, last_login_at = ?, supabase_user_id = COALESCE(?, supabase_user_id)
-    WHERE id = ?
-  `).run(totpEnabledNext, now, nextSupabaseId, userRow.id);
-
-  // Connect new active accounts with Elena Vance for immediate onboarding welcome
-  if (userRow.id !== 'usr_elena_01') {
-    db.prepare(`INSERT OR IGNORE INTO contacts (owner_id, contact_user_id, category, created_at) VALUES (?, 'usr_elena_01', 'Team', ?)`)
-      .run(userRow.id, now);
-  }
-
-  const updatedUser = db.prepare('SELECT * FROM users WHERE id = ?').get(userRow.id) as Record<string, unknown>;
-  const { accessToken, sessionId } = issueSessionAndTokens(res, updatedUser, deviceName, deviceOs, ip);
-  logAuthEvent(String(userRow.id), String(userRow.phone_e164), 'account_activated', ip, 0, { method, sessionId, supabaseSynced });
-
-  res.json({
-    accessToken,
-    sessionId,
-    supabaseSynced,
-    user: formatUserRow(updatedUser),
-    settings: getSettingsForUser(String(userRow.id)),
+  const assertion = verifyWebAuthnAssertion({
+    expectedChallenge: String(token.challenge),
+    clientDataJsonB64u: String(clientDataJsonB64u ?? ''),
+    authenticatorDataB64u: String(authenticatorDataB64u ?? ''),
+    signatureB64u: String(signatureB64u ?? ''),
+    publicKeySpkiB64: cred.public_key_spki,
+    previousSignCount: cred.sign_count,
   });
-});
-
-app.post('/api/auth/login', async (req, res) => {
-  const ip = req.ip || '127.0.0.1';
-  if (isRateLimited(registerIpBuckets, `login:${ip}`, 30, 10 * 60_000)) {
-    res.status(429).json({ error: 'Too many sign-in attempts from this network. Try again in 10 minutes.' });
+  if (!assertion.ok) {
+    logAuthEvent(String(userRow.id), String(userRow.phone_e164), 'passkey_login_failed', ip, 45, { error: assertion.error });
+    res.status(401).json({ error: assertion.error || 'Passkey verification failed.' });
     return;
   }
-  const {
-    identifier = '',
-    password = '',
-    totpCode,
-    approvalId,
-    pollToken,
-    deviceName = 'Web Browser',
-    deviceOs = 'Web',
-  } = req.body as {
-    identifier?: string;
-    password?: string;
-    totpCode?: string;
-    approvalId?: string;
-    pollToken?: string;
-    deviceName?: string;
-    deviceOs?: string;
-  };
-
-  if (!String(identifier).trim() || !String(password)) {
-    res.status(400).json({ error: 'Phone number or @username and password are required.' });
+  const consumed = consumeAuthChallenge(String(token.challengeId), 'webauthn_auth');
+  if (!consumed.ok) {
+    res.status(401).json({ error: consumed.error || 'Passkey challenge already used.' });
     return;
   }
-
-  const parsedIdentifier = parseLoginIdentifier(String(identifier));
-  const supabaseConfigured = isSupabaseConfigured(process.env);
-  let userRow = findUserByIdentifier(String(identifier));
-  let supabaseAuthVerified = false;
-  let supabaseLookup: Awaited<ReturnType<typeof authenticateSupabaseAccount>> | null = null;
-
-  const verifySupabaseCredentials = async (
-    identity?: {
-      phoneE164?: string | null;
-      phoneDigits?: string | null;
-      usernameLower?: string | null;
-      preferPhone?: boolean;
-    }
-  ) => {
-    if (!supabaseConfigured) return null;
-    if (!supabaseLookup) {
-      const subject = identity || {
-        phoneE164: parsedIdentifier.phoneE164,
-        phoneDigits: parsedIdentifier.phoneDigits,
-        usernameLower: parsedIdentifier.usernameLower,
-        preferPhone: parsedIdentifier.explicitPhone,
-      };
-      supabaseLookup = await authenticateSupabaseAccount(subject, String(password));
-    }
-    return supabaseLookup;
-  };
-
-  // Local SQLite is an ephemeral cache on Render. When an account exists only
-  // in Supabase (or local data was reset by a redeploy), authenticate against
-  // Supabase Auth and rebuild the local row before issuing a session.
-  if (!userRow) {
-    const supaLogin = await verifySupabaseCredentials();
-    if (supaLogin?.found && supaLogin.verified && supaLogin.profile) {
-      try {
-        userRow = ensureLocalUserFromSupabase(
-          supaLogin.profile,
-          supaLogin.supabaseUserId || supaLogin.profile.id,
-          String(password)
-        );
-        supabaseAuthVerified = true;
-      } catch (err) {
-        logAuthEvent(null, String(identifier).slice(0, 32), 'login_local_rehydrate_failed', ip, 10, {
-          error: (err as Error).message.slice(0, 160),
-        });
-        res.status(503).json({ error: 'Sign-in could not restore the local account. Try again shortly.' });
-        return;
-      }
-    } else if (supaLogin?.unavailable) {
-      logAuthEvent(null, String(identifier).slice(0, 32), 'login_supabase_unavailable', ip, 10);
-      res.status(503).json({
-        error: 'Sign-in is temporarily unavailable while the identity provider cannot be reached. Try again shortly.',
-      });
-      return;
-    } else if (supaLogin?.found) {
-      logAuthEvent(null, String(identifier).slice(0, 32), 'login_supabase_password_failed', ip, 35);
-      res.status(401).json({ error: 'Invalid phone/username or password.' });
-      return;
-    } else {
-      logAuthEvent(null, String(identifier).slice(0, 32), 'login_unknown_account', ip, 25);
-      res.status(401).json({ error: 'Invalid phone/username or password.' });
-      return;
-    }
-  }
-
-  if (userRow.locked_until && new Date(String(userRow.locked_until)).getTime() > Date.now()) {
-    logAuthEvent(String(userRow.id), String(userRow.phone_e164), 'login_blocked_lockout', ip, 60);
-    res.status(429).json({ error: 'Too many failed login attempts. This account is temporarily locked for 15 minutes.' });
-    return;
-  }
-
-  let passwordValid = Boolean(userRow.password_hash) && verifyPassword(String(password), String(userRow.password_hash));
-
-  // If the local hash is missing or stale, Supabase Auth is the fallback
-  // verifier. This also repairs accounts whose supabase_user_id was absent or
-  // pointed at an old Auth user.
-  if (!passwordValid) {
-    const supaLogin = await verifySupabaseCredentials({
-      phoneE164: userRow.phone_e164 ? String(userRow.phone_e164) : null,
-      phoneDigits: userRow.phone_e164 ? String(userRow.phone_e164).replace(/\D/g, '') : null,
-      usernameLower: userRow.username ? String(userRow.username).toLowerCase() : null,
-      preferPhone: Boolean(userRow.phone_e164),
-    });
-    if (supaLogin?.found && supaLogin.verified && supaLogin.profile) {
-      try {
-        userRow = ensureLocalUserFromSupabase(
-          supaLogin.profile,
-          supaLogin.supabaseUserId || supaLogin.profile.id,
-          String(password)
-        );
-        passwordValid = true;
-        supabaseAuthVerified = true;
-      } catch {
-        passwordValid = false;
-      }
-    }
-  }
-
-  if (!passwordValid) {
-    const nextAttempts = Number(userRow.failed_login_attempts || 0) + 1;
-    const lockedUntil = nextAttempts >= 5 ? new Date(Date.now() + 15 * 60_000).toISOString() : null;
-    db.prepare('UPDATE users SET failed_login_attempts = ?, locked_until = ? WHERE id = ?').run(nextAttempts, lockedUntil, userRow.id);
-    logAuthEvent(String(userRow.id), String(userRow.phone_e164), 'login_failed', ip, lockedUntil ? 80 : 35, { attempts: nextAttempts });
-    res.status(lockedUntil ? 429 : 401).json({
-      error: lockedUntil
-        ? 'Account locked for 15 minutes after 5 failed password attempts.'
-        : `Invalid phone/username or password. ${Math.max(0, 5 - nextAttempts)} attempts remaining before lockout.`,
-    });
-    return;
-  }
-
-  // A locally valid password is still checked against Supabase when available
-  // so a stale or missing supabase_user_id is repaired on successful sign-in.
-  if (!supabaseAuthVerified && supabaseConfigured) {
-    const supaLogin = await verifySupabaseCredentials({
-      phoneE164: userRow.phone_e164 ? String(userRow.phone_e164) : null,
-      phoneDigits: userRow.phone_e164 ? String(userRow.phone_e164).replace(/\D/g, '') : null,
-      usernameLower: userRow.username ? String(userRow.username).toLowerCase() : null,
-      preferPhone: Boolean(userRow.phone_e164),
-    });
-    if (supaLogin?.found && supaLogin.verified && supaLogin.profile) {
-      try {
-        userRow = ensureLocalUserFromSupabase(
-          supaLogin.profile,
-          supaLogin.supabaseUserId || supaLogin.profile.id,
-          String(password)
-        );
-        supabaseAuthVerified = true;
-      } catch {
-        // Local credentials remain authoritative; keep the local account usable.
-      }
-    }
-  }
-
-  db.prepare('UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE id = ?').run(userRow.id);
-
-  if (userRow.suspended) {
-    res.status(403).json({ error: 'This account has been suspended by an administrator.' });
-    return;
-  }
-
-  if (userRow.account_status === 'pending_verification') {
-    const totpSecret = String(userRow.totp_secret || generateTotpSecret());
-    if (!userRow.totp_secret) {
-      db.prepare('UPDATE users SET totp_secret = ? WHERE id = ?').run(totpSecret, userRow.id);
-    }
-    const activationToken = signScopedToken({ sub: String(userRow.id), purpose: 'activate' }, 1800);
-    const otpauthUrl = `otpauth://totp/MessengerPro:${encodeURIComponent(String(userRow.username || userRow.phone_e164))}?secret=${totpSecret}&issuer=MessengerPro`;
-    res.json({
-      requiresActivation: true,
-      accountStatus: 'pending_verification',
-      activationToken,
-      phoneE164: userRow.phone_e164,
-      username: userRow.username,
-      totpSecret,
-      otpauthUrl,
-      verificationNotice: VERIFICATION_LIMITATION_NOTICE,
-    });
-    return;
-  }
-
-  if (userRow.totp_enabled && userRow.totp_secret) {
-    if (approvalId && pollToken) {
-      const pollPayload = verifyScopedToken(pollToken, 'poll_approval');
-      if (!pollPayload || pollPayload.approvalId !== approvalId) {
-        res.status(401).json({ error: 'Invalid device approval token.' });
-        return;
-      }
-      const approval = db.prepare('SELECT * FROM device_approvals WHERE id = ? AND user_id = ? AND purpose = ?').get(approvalId, userRow.id, 'login') as
-        | { id: string; status: string; expires_at: string }
-        | undefined;
-      if (!approval || approval.status !== 'approved' || new Date(approval.expires_at).getTime() < Date.now()) {
-        res.status(401).json({ error: 'Trusted device approval pending or expired.' });
-        return;
-      }
-      db.prepare(`UPDATE device_approvals SET status = 'consumed' WHERE id = ?`).run(approvalId);
-    } else if (totpCode) {
-      if (!verifyTotpCode(String(userRow.totp_secret), String(totpCode))) {
-        logAuthEvent(String(userRow.id), String(userRow.phone_e164), 'login_totp_failed', ip, 45);
-        res.status(401).json({ error: 'Invalid 6-digit authenticator TOTP code.' });
-        return;
-      }
-    } else {
-      res.json({
-        requiresSecondFactor: true,
-        methods: ['totp', 'trusted_device'],
-        phoneE164: userRow.phone_e164,
-        username: userRow.username,
-      });
-      return;
-    }
-  }
+  db.prepare('UPDATE webauthn_credentials SET sign_count = ?, last_used_at = ? WHERE id = ?').run(
+    assertion.newSignCount,
+    new Date().toISOString(),
+    cred.id
+  );
 
   const now = new Date().toISOString();
   db.prepare('UPDATE users SET last_login_at = ?, presence_status = ? WHERE id = ?').run(now, 'available', userRow.id);
   const updatedUser = db.prepare('SELECT * FROM users WHERE id = ?').get(userRow.id) as Record<string, unknown>;
-  const { accessToken, sessionId } = issueSessionAndTokens(res, updatedUser, deviceName, deviceOs, ip);
-  logAuthEvent(String(userRow.id), String(userRow.phone_e164), 'login_success', ip, 0, {
-    sessionId,
-    deviceName,
-    supabaseAuthVerified,
-  });
-
+  const { accessToken, sessionId } = issueSessionAndTokens(
+    res,
+    updatedUser,
+    String(deviceName).slice(0, 80),
+    String(deviceOs).slice(0, 40),
+    ip
+  );
+  logAuthEvent(String(userRow.id), String(userRow.phone_e164), 'passkey_login_success', ip, 0, { sessionId });
   res.json({
     accessToken,
     sessionId,
-    supabaseAuthVerified,
     user: formatUserRow(updatedUser),
     settings: getSettingsForUser(String(userRow.id)),
+    phoneVerificationStatus: updatedUser.phone_verification_status || 'unverified',
+  });
+});
+
+app.post('/api/auth/recovery/options', (req, res) => {
+  const ip = req.ip || '127.0.0.1';
+  if (isRateLimited(registerIpBuckets, `recoveryopts:${ip}`, 15, 10 * 60_000)) {
+    res.status(429).json({ error: 'Too many recovery attempts. Wait 10 minutes.' });
+    return;
+  }
+  const phone = phoneFromAuthBody(req.body as Record<string, unknown>);
+  if (!phone.valid || !phone.e164) {
+    res.status(400).json({ error: phone.error || 'Enter a valid phone number.' });
+    return;
+  }
+  const userRow = db.prepare('SELECT * FROM users WHERE phone_e164 = ?').get(phone.e164) as Record<string, unknown> | undefined;
+  if (!userRow) {
+    res.json({
+      accountFound: false,
+      methods: { passkey: false, trustedDevice: false },
+      limitation:
+        'No account is registered for that phone number. There is no SMS, carrier, or phone-call verification to recover an account that was never created.',
+    });
+    return;
+  }
+  const methods = accountMethodsFor(userRow);
+  res.json({
+    accountFound: true,
+    methods: { passkey: methods.passkey, trustedDevice: methods.deviceApproval },
+    limitation:
+      'Recovery is limited to a passkey registered to this account or approval from an already signed-in trusted device. Because no SMS or telecom check is performed, support cannot prove ownership of an unverified phone number.',
+  });
+});
+
+app.post('/api/auth/register', async (_req, res) => {
+  res.status(410).json({
+    error:
+      'Password + @username registration is disabled. Register with a phone number and a device passkey instead. No SMS or telecom check is performed.',
+    use: '/api/auth/registration/options',
+  });
+});
+
+app.post('/api/auth/activate', async (_req, res) => {
+  res.status(410).json({
+    error: 'Password/TOTP activation is disabled. New accounts are activated by the passkey created during registration.',
+    use: '/api/auth/registration/options',
+  });
+});
+
+app.post('/api/auth/login', async (_req, res) => {
+  res.status(410).json({
+    error:
+      'Password sign-in is disabled. Sign in with a registered passkey or approve the sign-in on an already trusted device.',
+    use: ['/api/auth/login/options', '/api/auth/login/passkey', '/api/auth/device-approvals/request'],
   });
 });
 
 app.post('/api/auth/device-approvals/request', (req, res) => {
   const ip = req.ip || '127.0.0.1';
+  if (isRateLimited(registerIpBuckets, `aprvreq:${ip}`, 20, 10 * 60_000)) {
+    res.status(429).json({ error: 'Too many device approval requests. Try again in a few minutes.' });
+    return;
+  }
   const { identifier, activationToken, purpose = 'login', deviceName = 'New Device', deviceOs = 'Web' } = req.body as {
     identifier?: string;
     activationToken?: string;
-    purpose?: 'activate' | 'login' | 'password_reset';
+    purpose?: 'activate' | 'login' | 'recovery' | 'password_reset';
     deviceName?: string;
     deviceOs?: string;
   };
+
+  if (purpose !== 'login' && purpose !== 'recovery' && purpose !== 'activate' && purpose !== 'password_reset') {
+    res.status(400).json({ error: 'Unsupported approval purpose.' });
+    return;
+  }
 
   let userRow: Record<string, unknown> | undefined;
   if (activationToken) {
@@ -1079,39 +1100,68 @@ app.post('/api/auth/device-approvals/request', (req, res) => {
       userRow = db.prepare('SELECT * FROM users WHERE id = ?').get(String(payload.sub)) as Record<string, unknown> | undefined;
     }
   } else if (identifier) {
-    userRow = findUserByIdentifier(identifier);
+    // Phone numbers are the account identity. A legacy @username identifier is
+    // still resolved for existing sessions but is never requested for sign-in.
+    const parsed = parseLoginIdentifier(String(identifier));
+    if (parsed.phoneE164) {
+      userRow = db.prepare('SELECT * FROM users WHERE phone_e164 = ?').get(parsed.phoneE164) as Record<string, unknown> | undefined;
+    } else {
+      userRow = findUserByIdentifier(String(identifier));
+    }
   }
 
   if (!userRow) {
     res.status(404).json({ error: 'Account not found.' });
     return;
   }
+  const signInCheck = canAccountSignIn(userRow);
+  if (!signInCheck.ok) {
+    res.status(403).json({ error: signInCheck.error });
+    return;
+  }
 
   const now = new Date().toISOString();
-  const activeSessions = (
-    db.prepare('SELECT COUNT(*) as cnt FROM sessions WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?').get(userRow.id, now) as {
-      cnt: number;
-    }
-  ).cnt;
+  const activeSessions = activeSessionCount(String(userRow.id));
 
   if (activeSessions === 0) {
-    res.status(400).json({
-      error: 'No active trusted device session is signed in to approve this request. Verify using your Authenticator App (TOTP) or Recovery Code.',
+    res.status(409).json({
+      error:
+        'No trusted device is currently signed in to approve this request. Use a passkey registered to this account. Because no SMS/telecom check is used, there is no way to invent phone ownership.',
+      noTrustedDevice: true,
+      methods: { passkey: accountMethodsFor(userRow).passkey, deviceApproval: false },
     });
     return;
   }
 
   const approvalId = newId('aprv');
-  const expiresAt = new Date(Date.now() + 5 * 60_000).toISOString();
+  const createdAt = now;
+  const record = createApprovalRecord({ id: approvalId, userId: String(userRow.id), purpose });
   const approvalCode = String(crypto.randomInt(100_000, 1_000_000));
   db.prepare(`
     INSERT INTO device_approvals (id, user_id, phone_e164, purpose, approval_code_hash, device_name, device_os, ip_addr, status, expires_at, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
-  `).run(approvalId, userRow.id, userRow.phone_e164, purpose, hashSha256(approvalCode), String(deviceName).slice(0, 80), String(deviceOs).slice(0, 40), ip, expiresAt, now);
+  `).run(
+    approvalId,
+    userRow.id,
+    userRow.phone_e164,
+    purpose,
+    hashSha256(approvalCode),
+    String(deviceName).slice(0, 80),
+    String(deviceOs).slice(0, 40),
+    ip,
+    record.expiresAt,
+    createdAt
+  );
 
   const notifId = newId('ntf');
   db.prepare(`INSERT INTO notifications (id, user_id, category, title, body, link_target, is_read, created_at) VALUES (?, ?, 'security', ?, ?, 'settings', 0, ?)`)
-    .run(notifId, userRow.id, `Device Approval Requested (${purpose})`, `${deviceName} (${deviceOs}) requested verification from ${ip}. Review in Settings -> Devices.`, now);
+    .run(
+      notifId,
+      userRow.id,
+      `Device Approval Requested (${purpose})`,
+      `${deviceName} (${deviceOs}) requested sign-in from ${ip}. Review in Settings -> Devices. This request expires in 5 minutes and can be used once.`,
+      createdAt
+    );
 
   broadcastToUser(String(userRow.id), 'device:approval_request', {
     id: approvalId,
@@ -1119,13 +1169,85 @@ app.post('/api/auth/device-approvals/request', (req, res) => {
     device_name: deviceName,
     device_os: deviceOs,
     ip_addr: ip,
-    expires_at: expiresAt,
+    expires_at: record.expiresAt,
   });
 
   const pollToken = signScopedToken({ approvalId, purpose: 'poll_approval' }, 600);
   logAuthEvent(String(userRow.id), String(userRow.phone_e164), 'device_approval_requested', ip, 10, { approvalId, purpose });
 
-  res.status(201).json({ approvalId, pollToken, expiresAt, purpose });
+  res.status(201).json({ approvalId, pollToken, expiresAt: record.expiresAt, purpose });
+});
+
+app.post('/api/auth/device-approvals/:id/consume', (req, res) => {
+  const ip = req.ip || '127.0.0.1';
+  if (isRateLimited(registerIpBuckets, `aprvconsume:${ip}`, 30, 10 * 60_000)) {
+    res.status(429).json({ error: 'Too many approval attempts. Try again in a few minutes.' });
+    return;
+  }
+  const { pollToken, deviceName = 'Recognized Device', deviceOs = 'Web' } = req.body as {
+    pollToken?: string;
+    deviceName?: string;
+    deviceOs?: string;
+  };
+  const token = pollToken ? verifyScopedToken(String(pollToken), 'poll_approval') : null;
+  if (!token || token.approvalId !== req.params.id) {
+    res.status(401).json({ error: 'Invalid device approval token.' });
+    return;
+  }
+  const approval = db.prepare('SELECT * FROM device_approvals WHERE id = ?').get(req.params.id) as Record<string, unknown> | undefined;
+  if (!approval) {
+    res.status(404).json({ error: 'Device approval request not found.' });
+    return;
+  }
+  if (approval.purpose !== 'login' && approval.purpose !== 'recovery') {
+    res.status(400).json({ error: 'This approval cannot be used to sign in.' });
+    return;
+  }
+  const record = deviceApprovalRecord(approval);
+  const consumed = consumeApproval(record, String(approval.purpose));
+  if (!consumed.ok) {
+    if (effectiveApprovalStatus(record) === 'expired' && approval.status === 'pending') {
+      db.prepare(`UPDATE device_approvals SET status = 'expired' WHERE id = ?`).run(approval.id);
+    }
+    const status = effectiveApprovalStatus(record);
+    res.status(status === 'pending' ? 409 : 401).json({ error: consumed.error, status });
+    return;
+  }
+
+  const userRow = db.prepare('SELECT * FROM users WHERE id = ?').get(String(approval.user_id)) as Record<string, unknown> | undefined;
+  if (!userRow) {
+    res.status(404).json({ error: 'Account not found.' });
+    return;
+  }
+  const signInCheck = canAccountSignIn(userRow);
+  if (!signInCheck.ok) {
+    res.status(403).json({ error: signInCheck.error });
+    return;
+  }
+
+  db.prepare(`UPDATE device_approvals SET status = 'consumed' WHERE id = ?`).run(approval.id);
+  const now = new Date().toISOString();
+  db.prepare('UPDATE users SET last_login_at = ?, presence_status = ? WHERE id = ?').run(now, 'available', userRow.id);
+  const updatedUser = db.prepare('SELECT * FROM users WHERE id = ?').get(userRow.id) as Record<string, unknown>;
+  const { accessToken, sessionId } = issueSessionAndTokens(
+    res,
+    updatedUser,
+    String(deviceName).slice(0, 80),
+    String(deviceOs).slice(0, 40),
+    ip
+  );
+  logAuthEvent(String(userRow.id), String(userRow.phone_e164), 'device_approval_consumed', ip, 0, {
+    approvalId: approval.id,
+    purpose: approval.purpose,
+    sessionId,
+  });
+  res.json({
+    accessToken,
+    sessionId,
+    user: formatUserRow(updatedUser),
+    settings: getSettingsForUser(String(userRow.id)),
+    phoneVerificationStatus: updatedUser.phone_verification_status || 'unverified',
+  });
 });
 
 app.get('/api/auth/device-approvals', requireAuth, (req: AuthedRequest, res) => {
@@ -1148,14 +1270,23 @@ app.post('/api/auth/device-approvals/:id/respond', requireAuth, (req: AuthedRequ
     return;
   }
   const approval = db.prepare('SELECT * FROM device_approvals WHERE id = ? AND user_id = ?').get(req.params.id, req.auth!.userId) as
-    | { id: string; status: string; expires_at: string; phone_e164: string }
+    | Record<string, unknown>
     | undefined;
-  if (!approval || approval.status !== 'pending' || new Date(approval.expires_at).getTime() < Date.now()) {
-    res.status(404).json({ error: 'Pending approval request not found or expired.' });
+  if (!approval) {
+    res.status(404).json({ error: 'Pending approval request not found.' });
+    return;
+  }
+  // The authenticated approver must belong to the same account. The requesting
+  // browser is unauthenticated, so it cannot approve its own request.
+  const transition = decideApproval(deviceApprovalRecord(approval), decision, req.auth!.userId);
+  if (!transition.ok) {
+    res.status(409).json({ error: transition.error, status: transition.status });
     return;
   }
   db.prepare('UPDATE device_approvals SET status = ? WHERE id = ?').run(decision, approval.id);
-  logAuthEvent(req.auth!.userId, approval.phone_e164, `device_approval_${decision}`, req.ip || '127.0.0.1', 0, { approvalId: approval.id });
+  logAuthEvent(req.auth!.userId, String(approval.phone_e164), `device_approval_${decision}`, req.ip || '127.0.0.1', 0, {
+    approvalId: approval.id,
+  });
   broadcastToUser(req.auth!.userId, 'device:approval_resolved', { id: approval.id, status: decision });
   res.json({ ok: true, status: decision });
 });
@@ -1178,102 +1309,19 @@ app.get('/api/auth/device-approvals/:id/status', (req, res) => {
   res.json({ id: approval.id, status: effectiveStatus, expires_at: approval.expires_at });
 });
 
-app.post('/api/auth/password-reset/request', (req, res) => {
-  const ip = req.ip || '127.0.0.1';
-  if (isRateLimited(registerIpBuckets, `reset:${ip}`, 10, 10 * 60_000)) {
-    res.status(429).json({ error: 'Too many recovery attempts. Wait 10 minutes.' });
-    return;
-  }
-  const { identifier = '' } = req.body as { identifier?: string };
-  const userRow = findUserByIdentifier(String(identifier));
-  if (!userRow) {
-    res.status(404).json({ error: 'No account matched that phone number or @username.' });
-    return;
-  }
-  const recoveryHashes = JSON.parse(String(userRow.recovery_codes_hash_json || '[]')) as string[];
-  const now = new Date().toISOString();
-  const hasTrustedSession =
-    (db.prepare('SELECT COUNT(*) as cnt FROM sessions WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?').get(userRow.id, now) as { cnt: number }).cnt > 0;
-
-  res.json({
-    accountFound: true,
-    methods: {
-      recoveryCodeAvailable: recoveryHashes.length > 0,
-      totpAvailable: Boolean(userRow.totp_enabled && userRow.totp_secret),
-      trustedDeviceAvailable: hasTrustedSession,
-    },
+app.post('/api/auth/password-reset/request', (_req, res) => {
+  res.status(410).json({
+    error:
+      'Password recovery is disabled because this account has no password. Recover with a registered passkey or approval from an already signed-in trusted device.',
+    use: '/api/auth/recovery/options',
   });
 });
 
-app.post('/api/auth/password-reset/confirm', async (req, res) => {
-  const ip = req.ip || '127.0.0.1';
-  const { identifier = '', method = 'recovery_code', verificationValue = '', newPassword = '', approvalId, pollToken } = req.body as {
-    identifier?: string;
-    method?: 'recovery_code' | 'totp' | 'trusted_device';
-    verificationValue?: string;
-    newPassword?: string;
-    approvalId?: string;
-    pollToken?: string;
-  };
-
-  const pwCheck = validatePasswordStrength(String(newPassword));
-  if (!pwCheck.valid) {
-    res.status(400).json({ error: pwCheck.error });
-    return;
-  }
-
-  const userRow = findUserByIdentifier(String(identifier));
-  if (!userRow) {
-    res.status(404).json({ error: 'Account not found.' });
-    return;
-  }
-
-  if (method === 'trusted_device') {
-    const pollPayload = pollToken ? verifyScopedToken(pollToken, 'poll_approval') : null;
-    if (!approvalId || !pollPayload || pollPayload.approvalId !== approvalId) {
-      res.status(401).json({ error: 'Invalid device approval token.' });
-      return;
-    }
-    const approval = db.prepare('SELECT * FROM device_approvals WHERE id = ? AND user_id = ? AND purpose = ?').get(approvalId, userRow.id, 'password_reset') as
-      | { id: string; status: string; expires_at: string }
-      | undefined;
-    if (!approval || approval.status !== 'approved' || new Date(approval.expires_at).getTime() < Date.now()) {
-      res.status(401).json({ error: 'Trusted device approval has not been granted or has expired.' });
-      return;
-    }
-    db.prepare(`UPDATE device_approvals SET status = 'consumed' WHERE id = ?`).run(approvalId);
-  } else if (method === 'totp') {
-    if (!userRow.totp_enabled || !userRow.totp_secret || !verifyTotpCode(String(userRow.totp_secret), String(verificationValue))) {
-      logAuthEvent(String(userRow.id), String(userRow.phone_e164), 'password_reset_totp_failed', ip, 40);
-      res.status(401).json({ error: 'Invalid 6-digit authenticator code.' });
-      return;
-    }
-  } else {
-    const cleanCode = String(verificationValue).trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
-    const codeHash = hashSha256(cleanCode);
-    const existingHashes = JSON.parse(String(userRow.recovery_codes_hash_json || '[]')) as string[];
-    const idx = existingHashes.indexOf(codeHash);
-    if (idx === -1) {
-      logAuthEvent(String(userRow.id), String(userRow.phone_e164), 'password_reset_code_failed', ip, 40);
-      res.status(401).json({ error: 'Invalid or already-used recovery code.' });
-      return;
-    }
-    existingHashes.splice(idx, 1);
-    db.prepare('UPDATE users SET recovery_codes_hash_json = ? WHERE id = ?').run(JSON.stringify(existingHashes), userRow.id);
-  }
-
-  const now = new Date().toISOString();
-  db.prepare('UPDATE users SET password_hash = ?, failed_login_attempts = 0, locked_until = NULL WHERE id = ?').run(
-    hashPassword(String(newPassword)),
-    userRow.id
-  );
-  db.prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL').run(now, userRow.id);
-  if (userRow.supabase_user_id && isSupabaseConfigured(process.env)) {
-    await syncSupabasePasswordReset(String(userRow.supabase_user_id), String(newPassword));
-  }
-  logAuthEvent(String(userRow.id), String(userRow.phone_e164), 'password_reset_completed', ip, 0, { method });
-
-  res.json({ ok: true, message: 'Password updated and all previous sessions revoked. Sign in with your new password.' });
+app.post('/api/auth/password-reset/confirm', async (_req, res) => {
+  res.status(410).json({
+    error: 'Password recovery is disabled. Use a registered passkey or approval from an already signed-in trusted device.',
+    use: '/api/auth/recovery/options',
+  });
 });
 
 function extractRefreshCookie(req: express.Request): string | null {
@@ -1482,29 +1530,94 @@ app.post('/api/auth/totp/disable', requireAuth, (req: AuthedRequest, res) => {
   res.json({ enabled: false });
 });
 
+function getAppLockRow(userId: string) {
+  return db
+    .prepare('SELECT pin_hash, app_lock_enabled, app_lock_mode FROM users WHERE id = ?')
+    .get(userId) as { pin_hash: string | null; app_lock_enabled: number | null; app_lock_mode: string | null } | undefined;
+}
+
+app.get('/api/auth/app-lock', requireAuth, (req: AuthedRequest, res) => {
+  const row = getAppLockRow(req.auth!.userId);
+  res.json({
+    enabled: Boolean(row?.app_lock_enabled ?? row?.pin_hash),
+    mode: (row?.app_lock_mode as AppLockMode | null) || (row?.pin_hash ? 'pin' : null),
+  });
+});
+
+app.post('/api/auth/app-lock/set', requireAuth, (req: AuthedRequest, res) => {
+  const { enabled = true, mode = 'pin', secret, currentSecret } = req.body as {
+    enabled?: boolean;
+    mode?: AppLockMode;
+    secret?: string;
+    currentSecret?: string;
+  };
+  const row = getAppLockRow(req.auth!.userId);
+  const currentlyEnabled = Boolean(row?.app_lock_enabled ?? row?.pin_hash);
+  const currentMode = ((row?.app_lock_mode as AppLockMode | null) || (row?.pin_hash ? 'pin' : 'pin')) as AppLockMode;
+  if (currentlyEnabled && !verifyAppLockSecret(currentMode, String(currentSecret ?? secret ?? ''), row?.pin_hash)) {
+    res.status(401).json({ error: 'Enter your current App Lock PIN or pattern to change it.' });
+    return;
+  }
+  if (!enabled) {
+    db.prepare('UPDATE users SET app_lock_enabled = 0, app_lock_mode = NULL, pin_hash = NULL WHERE id = ?').run(req.auth!.userId);
+    res.json({ enabled: false, mode: null, pin_enabled: false });
+    return;
+  }
+  const check = validateAppLockSecret(mode, secret);
+  if (!check.valid) {
+    res.status(400).json({ error: check.error || 'Invalid App Lock secret.' });
+    return;
+  }
+  db.prepare('UPDATE users SET app_lock_enabled = 1, app_lock_mode = ?, pin_hash = ? WHERE id = ?').run(
+    check.mode,
+    hashAppLockSecret(check.mode, check.secret),
+    req.auth!.userId
+  );
+  res.json({ enabled: true, mode: check.mode, pin_enabled: true });
+});
+
+app.post('/api/auth/app-lock/verify', requireAuth, (req: AuthedRequest, res) => {
+  const { secret, pin } = req.body as { secret?: string; pin?: string };
+  const row = getAppLockRow(req.auth!.userId);
+  const mode = ((row?.app_lock_mode as AppLockMode | null) || 'pin') as AppLockMode;
+  if (!row?.pin_hash || !verifyAppLockSecret(mode, String(secret ?? pin ?? ''), row.pin_hash)) {
+    res.status(401).json({ error: mode === 'pattern' ? 'Incorrect App Lock pattern.' : 'Incorrect App Lock PIN.' });
+    return;
+  }
+  res.json({ unlocked: true, mode });
+});
+
+// Legacy PIN endpoints retained for older clients. New clients use
+// /api/auth/app-lock/* which supports both PIN and pattern.
 app.post('/api/auth/pin/set', requireAuth, (req: AuthedRequest, res) => {
   const { pin } = req.body as { pin?: string };
   if (pin === null || pin === '') {
-    db.prepare('UPDATE users SET pin_hash = NULL WHERE id = ?').run(req.auth!.userId);
-    res.json({ pin_enabled: false });
+    db.prepare('UPDATE users SET app_lock_enabled = 0, app_lock_mode = NULL, pin_hash = NULL WHERE id = ?').run(req.auth!.userId);
+    res.json({ pin_enabled: false, enabled: false, mode: null });
     return;
   }
-  if (!/^\d{4,6}$/.test(String(pin ?? ''))) {
-    res.status(400).json({ error: 'PIN must be 4 to 6 digits.' });
+  const check = validateAppLockSecret('pin', pin);
+  if (!check.valid) {
+    res.status(400).json({ error: check.error });
     return;
   }
-  db.prepare('UPDATE users SET pin_hash = ? WHERE id = ?').run(hashPin(String(pin)), req.auth!.userId);
-  res.json({ pin_enabled: true });
+  db.prepare('UPDATE users SET app_lock_enabled = 1, app_lock_mode = ?, pin_hash = ? WHERE id = ?').run(
+    'pin',
+    hashAppLockSecret('pin', check.secret),
+    req.auth!.userId
+  );
+  res.json({ pin_enabled: true, enabled: true, mode: 'pin' });
 });
 
 app.post('/api/auth/pin/verify', requireAuth, (req: AuthedRequest, res) => {
   const { pin } = req.body as { pin?: string };
-  const user = db.prepare('SELECT pin_hash FROM users WHERE id = ?').get(req.auth!.userId) as { pin_hash: string | null };
-  if (!user.pin_hash || !verifyPin(String(pin ?? ''), user.pin_hash)) {
+  const row = getAppLockRow(req.auth!.userId);
+  const mode = ((row?.app_lock_mode as AppLockMode | null) || 'pin') as AppLockMode;
+  if (!row?.pin_hash || !verifyAppLockSecret(mode, String(pin ?? ''), row.pin_hash)) {
     res.status(401).json({ error: 'Incorrect App Lock PIN.' });
     return;
   }
-  res.json({ unlocked: true });
+  res.json({ unlocked: true, mode });
 });
 
 app.get('/api/auth/export', requireAuth, (req: AuthedRequest, res) => {
@@ -1527,75 +1640,11 @@ app.post('/api/auth/account/delete', requireAuth, (req: AuthedRequest, res) => {
   res.json({ scheduled: true, graceDays: 30 });
 });
 
-app.post('/api/auth/verification/retry', (req, res) => {
-  const ip = req.ip || '127.0.0.1';
-  if (isRateLimited(registerIpBuckets, `vretry:${ip}`, 10, 10 * 60_000)) {
-    res.status(429).json({ error: 'Too many verification retry requests. Please wait a few minutes.' });
-    return;
-  }
-
-  const { activationToken, identifier, purpose = 'activate' } = req.body as {
-    activationToken?: string;
-    identifier?: string;
-    purpose?: 'activate' | 'login' | 'password_reset';
-  };
-
-  let userRow: Record<string, unknown> | undefined;
-  let validActivationScope = false;
-  if (activationToken) {
-    const payload = verifyScopedToken(activationToken, 'activate');
-    if (payload?.sub) {
-      validActivationScope = true;
-      userRow = db.prepare('SELECT * FROM users WHERE id = ?').get(String(payload.sub)) as Record<string, unknown> | undefined;
-    }
-  } else if (identifier) {
-    userRow = findUserByIdentifier(identifier);
-  }
-
-  if (!userRow) {
-    res.status(404).json({ error: 'Pending or matching account not found.' });
-    return;
-  }
-
-  const now = new Date().toISOString();
-  const activeSessions = (
-    db.prepare('SELECT COUNT(*) as cnt FROM sessions WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?').get(userRow.id, now) as {
-      cnt: number;
-    }
-  ).cnt;
-
-  logAuthEvent(String(userRow.id), String(userRow.phone_e164), 'internet_verification_retried', ip, 0, {
-    purpose,
-    channel: 'internet_totp_and_device_approval',
-    activeSessions,
-  });
-
-  if (validActivationScope && userRow.account_status === 'pending_verification') {
-    const totpSecret = String(userRow.totp_secret || generateTotpSecret());
-    if (!userRow.totp_secret) {
-      db.prepare('UPDATE users SET totp_secret = ? WHERE id = ?').run(totpSecret, userRow.id);
-    }
-    const freshActivationToken = signScopedToken({ sub: String(userRow.id), purpose: 'activate' }, 1800);
-    const otpauthUrl = `otpauth://totp/MessengerPro:${encodeURIComponent(String(userRow.username || userRow.phone_e164))}?secret=${totpSecret}&issuer=MessengerPro`;
-    res.json({
-      delivered: true,
-      channel: 'internet_totp_and_device_approval',
-      status: 'dispatched',
-      activationToken: freshActivationToken,
-      totpSecret,
-      otpauthUrl,
-      activeTrustedDevices: activeSessions,
-      message: 'Internet verification challenge refreshed. Enter the 6-digit TOTP code or approve from a trusted device.',
-    });
-    return;
-  }
-
-  res.json({
-    delivered: true,
-    channel: 'internet_totp_and_device_approval',
-    status: 'dispatched',
-    activeTrustedDevices: activeSessions,
-    message: 'Internet verification prompt refreshed over encrypted WebSockets.',
+app.post('/api/auth/verification/retry', (_req, res) => {
+  res.status(410).json({
+    error:
+      'There is no SMS or TOTP activation step to retry. Sign in with a passkey or request approval from an already trusted device.',
+    use: ['/api/auth/login/options', '/api/auth/device-approvals/request'],
   });
 });
 
@@ -1636,7 +1685,16 @@ app.post('/api/auth/webauthn/register-options', requireAuth, (req: AuthedRequest
     credential_id: string;
   }>;
   const challenge = generateWebAuthnChallenge();
-  const challengeToken = signScopedToken({ sub: user.id, challenge, purpose: 'webauthn_register' }, 300);
+  const challengeRecord = createAuthChallenge({
+    purpose: 'webauthn_register',
+    challenge,
+    userId: user.id,
+    phoneE164: user.phone_e164,
+  });
+  const challengeToken = signScopedToken(
+    { sub: user.id, challengeId: challengeRecord.id, challenge, purpose: 'webauthn_register' },
+    300
+  );
   res.json({
     challenge,
     challengeToken,
@@ -1655,8 +1713,19 @@ app.post('/api/auth/webauthn/register-verify', requireAuth, (req: AuthedRequest,
     deviceLabel?: string;
   };
   const verifiedToken = challengeToken ? verifyScopedToken(challengeToken, 'webauthn_register') : null;
-  if (!verifiedToken || verifiedToken.sub !== req.auth!.userId || !verifiedToken.challenge) {
+  if (!verifiedToken || verifiedToken.sub !== req.auth!.userId || !verifiedToken.challenge || !verifiedToken.challengeId) {
     res.status(401).json({ error: 'WebAuthn registration challenge expired.' });
+    return;
+  }
+  const challengeRow = loadAuthChallenge(String(verifiedToken.challengeId));
+  if (
+    !challengeRow ||
+    challengeRow.consumed_at ||
+    String(challengeRow.expires_at) <= new Date().toISOString() ||
+    String(challengeRow.challenge) !== String(verifiedToken.challenge) ||
+    String(challengeRow.user_id) !== req.auth!.userId
+  ) {
+    res.status(401).json({ error: 'WebAuthn registration challenge expired or already used.' });
     return;
   }
   if (!credentialId || !publicKeySpkiB64 || !clientDataJsonB64u) {
@@ -1676,6 +1745,11 @@ app.post('/api/auth/webauthn/register-verify', requireAuth, (req: AuthedRequest,
     crypto.createPublicKey({ key: Buffer.from(publicKeySpkiB64, 'base64'), format: 'der', type: 'spki' });
   } catch {
     res.status(400).json({ error: 'Invalid SPKI public key encoding.' });
+    return;
+  }
+  const consumed = consumeAuthChallenge(String(verifiedToken.challengeId), 'webauthn_register');
+  if (!consumed.ok) {
+    res.status(401).json({ error: consumed.error || 'WebAuthn registration challenge already used.' });
     return;
   }
 
@@ -1700,7 +1774,15 @@ app.post('/api/auth/webauthn/auth-options', requireAuth, (req: AuthedRequest, re
     return;
   }
   const challenge = generateWebAuthnChallenge();
-  const challengeToken = signScopedToken({ sub: req.auth!.userId, challenge, purpose: 'webauthn_auth' }, 300);
+  const challengeRecord = createAuthChallenge({
+    purpose: 'webauthn_auth',
+    challenge,
+    userId: req.auth!.userId,
+  });
+  const challengeToken = signScopedToken(
+    { sub: req.auth!.userId, challengeId: challengeRecord.id, challenge, purpose: 'webauthn_auth' },
+    300
+  );
   res.json({
     challenge,
     challengeToken,
@@ -1717,8 +1799,19 @@ app.post('/api/auth/webauthn/auth-verify', requireAuth, (req: AuthedRequest, res
     signatureB64u?: string;
   };
   const verifiedToken = challengeToken ? verifyScopedToken(challengeToken, 'webauthn_auth') : null;
-  if (!verifiedToken || verifiedToken.sub !== req.auth!.userId || !verifiedToken.challenge) {
+  if (!verifiedToken || verifiedToken.sub !== req.auth!.userId || !verifiedToken.challenge || !verifiedToken.challengeId) {
     res.status(401).json({ error: 'WebAuthn authentication challenge expired.' });
+    return;
+  }
+  const challengeRow = loadAuthChallenge(String(verifiedToken.challengeId));
+  if (
+    !challengeRow ||
+    challengeRow.consumed_at ||
+    String(challengeRow.expires_at) <= new Date().toISOString() ||
+    String(challengeRow.challenge) !== String(verifiedToken.challenge) ||
+    String(challengeRow.user_id) !== req.auth!.userId
+  ) {
+    res.status(401).json({ error: 'WebAuthn authentication challenge expired or already used.' });
     return;
   }
   const cred = db
@@ -1740,6 +1833,11 @@ app.post('/api/auth/webauthn/auth-verify', requireAuth, (req: AuthedRequest, res
   });
   if (!assertion.ok) {
     res.status(401).json({ error: assertion.error || 'Biometric assertion failed.' });
+    return;
+  }
+  const consumed = consumeAuthChallenge(String(verifiedToken.challengeId), 'webauthn_auth');
+  if (!consumed.ok) {
+    res.status(401).json({ error: consumed.error || 'WebAuthn authentication challenge already used.' });
     return;
   }
   db.prepare('UPDATE webauthn_credentials SET sign_count = ?, last_used_at = ? WHERE id = ?').run(

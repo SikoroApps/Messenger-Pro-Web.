@@ -20,6 +20,7 @@ import {
 import { apiFetch, createWebSocketClient, setAccessToken, tryRefreshSession } from './lib/api';
 import { isWebAuthnSupported, signBrowserPasskeyAssertion } from './lib/webauthnClient';
 import { AuthFlow } from './components/AuthFlow';
+import { PatternPad } from './components/PatternPad';
 import { ChatsWorkspace } from './components/ChatsWorkspace';
 import { ContactsView } from './components/ContactsView';
 import { CallsWorkspace, type ActiveCallState } from './components/CallsWorkspace';
@@ -76,6 +77,7 @@ export default function App() {
 
   const [appLocked, setAppLocked] = useState(false);
   const [unlockPin, setUnlockPin] = useState('');
+  const [unlockPattern, setUnlockPattern] = useState('');
   const [unlockError, setUnlockError] = useState<string | null>(null);
   const [ariaAnnouncement, setAriaAnnouncement] = useState('');
 
@@ -121,26 +123,9 @@ export default function App() {
       if (restored) {
         setCurrentUser(restored.user);
         setSettings(restored.settings);
-        if (restored.user.pin_enabled) setAppLocked(true);
+        if (restored.user.app_lock_enabled || restored.user.pin_enabled) setAppLocked(true);
         setBooting(false);
         return;
-      }
-
-      const params = new URLSearchParams(window.location.search);
-      if (params.get('autostart') === '1') {
-        try {
-          const login = await apiFetch<{ accessToken?: string; user?: UserProfile; settings?: UserSettings }>('/api/auth/login', {
-            method: 'POST',
-            body: JSON.stringify({ identifier: '+14155550101', password: 'MessengerPro#2026' }),
-          });
-          if (login.accessToken && login.user && login.settings) {
-            setAccessToken(login.accessToken);
-            setCurrentUser(login.user);
-            setSettings(login.settings);
-          }
-        } catch {
-          // Fall back to Welcome screen
-        }
       }
       setBooting(false);
     };
@@ -333,38 +318,53 @@ export default function App() {
   }
 
   if (appLocked) {
+    const appLockMode = currentUser.app_lock_mode || 'pin';
+    const submitUnlock = async () => {
+      setUnlockError(null);
+      try {
+        await apiFetch('/api/auth/app-lock/verify', {
+          method: 'POST',
+          body: JSON.stringify(appLockMode === 'pattern' ? { secret: unlockPattern } : { secret: unlockPin }),
+        });
+        setAppLocked(false);
+        setUnlockPin('');
+        setUnlockPattern('');
+      } catch (err) {
+        setUnlockError((err as Error).message);
+      }
+    };
     return (
       <div className="min-h-screen flex items-center justify-center p-4 bg-slate-950 text-white">
         <div className="w-full max-w-sm p-8 rounded-2xl bg-slate-900 border border-slate-800 space-y-5 text-center">
           <Lock className="w-8 h-8 text-blue-500 mx-auto" />
           <h1 className="font-display text-xl font-bold">Messenger Pro Locked</h1>
-          <p className="text-xs text-slate-400">Enter your App Lock PIN to unlock conversations.</p>
+          <p className="text-xs text-slate-400">
+            {appLockMode === 'pattern' ? 'Draw your App Lock pattern to unlock conversations.' : 'Enter your App Lock PIN to unlock conversations.'}
+          </p>
           {unlockError && <p className="text-xs text-red-400">{unlockError}</p>}
           <form
             onSubmit={async (e) => {
               e.preventDefault();
-              try {
-                await apiFetch('/api/auth/pin/verify', { method: 'POST', body: JSON.stringify({ pin: unlockPin }) });
-                setAppLocked(false);
-                setUnlockPin('');
-                setUnlockError(null);
-              } catch (err) {
-                setUnlockError((err as Error).message);
-              }
+              await submitUnlock();
             }}
             className="space-y-3"
           >
-            <input
-              type="password"
-              inputMode="numeric"
-              value={unlockPin}
-              onChange={(e) => setUnlockPin(e.target.value)}
-              placeholder="PIN"
-              className="w-full min-h-[46px] px-4 rounded-xl bg-slate-950 border border-slate-700 text-center font-mono text-lg tracking-widest"
-              required
-            />
+            {appLockMode === 'pattern' ? (
+              <PatternPad value={unlockPattern} onChange={setUnlockPattern} label="Tap 4–9 dots in order" />
+            ) : (
+              <input
+                type="password"
+                inputMode="numeric"
+                maxLength={6}
+                value={unlockPin}
+                onChange={(e) => setUnlockPin(e.target.value.replace(/\D/g, ''))}
+                placeholder="PIN"
+                className="w-full min-h-[46px] px-4 rounded-xl bg-slate-950 border border-slate-700 text-center font-mono text-lg tracking-widest"
+                required
+              />
+            )}
             <button type="submit" className="w-full min-h-[46px] bg-blue-600 rounded-xl font-semibold text-sm">
-              Unlock with PIN
+              {appLockMode === 'pattern' ? 'Unlock with Pattern' : 'Unlock with PIN'}
             </button>
           </form>
           {isWebAuthnSupported() && (
@@ -457,7 +457,7 @@ export default function App() {
             {unreadNotifs > 0 && <span className="font-mono font-bold text-blue-600 tabular-nums">{unreadNotifs}</span>}
           </button>
 
-          {currentUser.pin_enabled && (
+          {(currentUser.app_lock_enabled || currentUser.pin_enabled) && (
             <button
               type="button"
               onClick={() => setAppLocked(true)}

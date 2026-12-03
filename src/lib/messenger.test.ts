@@ -794,3 +794,199 @@ test('TURN URI parser, RFC-5766 Allocate probe packet, and live UDP TURN handsha
 });
 
 
+
+// ---------------------------------------------------------------------------
+// Internet-only phone identity, passkey / trusted-device access, App Lock
+// ---------------------------------------------------------------------------
+
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import {
+  APPROVAL_TTL_MS,
+  PHONE_VERIFICATION_NOTICE,
+  consumeApproval,
+  consumeChallenge,
+  createApprovalRecord,
+  decideApproval,
+  effectiveApprovalStatus,
+  phoneVerificationStatus,
+} from '../../server/deviceAuth';
+import {
+  defaultAppLockState,
+  hashAppLockSecret,
+  validateAppLockSecret,
+  validatePatternSecret,
+  validatePinSecret,
+  verifyAppLockSecret,
+} from '../../server/appLock';
+
+const repoFile = (path: string) => readFileSync(resolve(process.cwd(), path), 'utf8');
+
+test('Phone registration/sign-in source uses passkeys and trusted devices, never SMS OTP', () => {
+  const server = repoFile('server.ts');
+  const authFlow = repoFile('src/components/AuthFlow.tsx');
+  const otpEdge = repoFile('supabase/functions/otp-dispatch/index.ts');
+
+  // New endpoints exist and the legacy credential endpoints are retired.
+  assert.match(server, /\/api\/auth\/registration\/options/);
+  assert.match(server, /\/api\/auth\/registration\/verify/);
+  assert.match(server, /\/api\/auth\/login\/passkey/);
+  assert.match(server, /\/api\/auth\/device-approvals\/:id\/consume/);
+  assert.match(server, /app\.post\('\/api\/auth\/login', async \(_req, res\) => \{\s*res\.status\(410\)/);
+  assert.match(server, /app\.post\('\/api\/auth\/register', async \(_req, res\) => \{\s*res\.status\(410\)/);
+
+  // No SMS or Supabase phone OTP path remains anywhere in the edge function.
+  assert.doesNotMatch(otpEdge, /signInWithOtp/);
+  assert.doesNotMatch(otpEdge, /SUPABASE_SERVICE_ROLE_KEY/);
+  assert.match(otpEdge, /status: 410/);
+
+  // The rebuilt client never submits a password, username-only login, or TOTP.
+  assert.doesNotMatch(authFlow, /type="password"/i);
+  assert.doesNotMatch(authFlow, /\/api\/auth\/login'/);
+  assert.doesNotMatch(authFlow, /totp/i);
+  assert.match(authFlow, /\/api\/auth\/registration\/options/);
+  assert.match(authFlow, /\/api\/auth\/login\/passkey/);
+  assert.match(authFlow, /\/api\/auth\/device-approvals\/request/);
+});
+
+test('Registration enforces one account per phone and reports duplicate accounts', () => {
+  const server = repoFile('server.ts');
+  const registration = server.slice(
+    server.indexOf("app.post('/api/auth/registration/options'"),
+    server.indexOf("app.post('/api/auth/registration/verify'")
+  );
+  assert.match(registration, /SELECT \* FROM users WHERE phone_e164 = \?/);
+  assert.match(registration, /status\(409\)/);
+  assert.match(registration, /existingAccount: true/);
+  assert.match(registration, /phoneVerificationNotice/);
+  assert.match(registration, /isRateLimited/);
+});
+
+test('Trusted-device approvals reject self-approval, expire, bind purpose, and are single-use', () => {
+  const now = Date.parse('2026-01-01T00:00:00.000Z');
+  const record = createApprovalRecord({ id: 'aprv_1', userId: 'usr_1', purpose: 'login', nowMs: now });
+  assert.equal(record.status, 'pending');
+  assert.equal(Date.parse(record.expiresAt) - now, APPROVAL_TTL_MS);
+
+  // The unauthenticated requesting browser cannot approve itself.
+  assert.equal(decideApproval(record, 'approved', 'usr_attacker', now).ok, false);
+  assert.equal(decideApproval(record, 'approved', '', now).ok, false);
+
+  // Wrong purpose cannot be consumed even after approval.
+  const approved = decideApproval(record, 'approved', 'usr_1', now);
+  assert.equal(approved.ok, true);
+  assert.equal(consumeApproval(approved.value!, 'recovery', now).ok, false);
+
+  // Approved requests can be consumed exactly once.
+  const consumed = consumeApproval(approved.value!, 'login', now);
+  assert.equal(consumed.ok, true);
+  assert.equal(consumed.status, 'consumed');
+  assert.equal(consumeApproval(consumed.value!, 'login', now).ok, false);
+  assert.equal(consumeApproval(consumed.value!, 'login', now).status, 'consumed');
+
+  // Expired and rejected requests never become usable.
+  const expired = createApprovalRecord({ id: 'aprv_2', userId: 'usr_1', purpose: 'login', nowMs: now - APPROVAL_TTL_MS - 1 });
+  assert.equal(effectiveApprovalStatus(expired, now), 'expired');
+  assert.equal(decideApproval(expired, 'approved', 'usr_1', now).ok, false);
+  const rejected = decideApproval(record, 'rejected', 'usr_1', now);
+  assert.equal(rejected.status, 'rejected');
+  assert.equal(consumeApproval(rejected.value!, 'login', now).ok, false);
+});
+
+test('Passkey challenges are purpose-bound, expiring, and single-use', () => {
+  const now = Date.now();
+  const base = {
+    id: 'chl_1',
+    purpose: 'webauthn_auth',
+    challenge: 'random-challenge',
+    userId: 'usr_1',
+    phoneE164: null as string | null,
+    expiresAt: new Date(now + 60_000).toISOString(),
+    consumedAt: null as string | null,
+  };
+  assert.equal(consumeChallenge(undefined, 'webauthn_auth', now).ok, false);
+  assert.equal(consumeChallenge(base, 'webauthn_register', now).ok, false);
+  const first = consumeChallenge(base, 'webauthn_auth', now);
+  assert.equal(first.ok, true);
+  assert.ok(first.value?.consumedAt);
+  assert.equal(consumeChallenge(first.value, 'webauthn_auth', now).ok, false);
+  const expired = { ...base, expiresAt: new Date(now - 1).toISOString() };
+  assert.equal(consumeChallenge(expired, 'webauthn_auth', now).ok, false);
+});
+
+test('Typed phone numbers are never claimed as telecom-verified', () => {
+  for (const legacyFlag of [true, false, 1, '1', null, undefined]) {
+    assert.deepEqual(phoneVerificationStatus(legacyFlag), {
+      phone_verified: false,
+      phone_verification_status: 'unverified',
+      phone_verification_method: 'none',
+    });
+  }
+  assert.match(PHONE_VERIFICATION_NOTICE, /No SMS, phone call, or telecom check/);
+  assert.match(PHONE_VERIFICATION_NOTICE, /unverified/);
+});
+
+test('App Lock defaults to OFF and validates only 4-6 digit PINs or 4-9 unique pattern dots', () => {
+  assert.deepEqual(defaultAppLockState(), { enabled: false, mode: null });
+
+  assert.equal(validatePinSecret('1234').valid, true);
+  assert.equal(validatePinSecret('123456').valid, true);
+  assert.equal(validatePinSecret('123').valid, false);
+  assert.equal(validatePinSecret('1234567').valid, false);
+  assert.equal(validatePinSecret('12a4').valid, false);
+
+  assert.equal(validatePatternSecret('0123').valid, true);
+  assert.equal(validatePatternSecret('012345678').valid, true);
+  assert.equal(validatePatternSecret('012').valid, false);
+  assert.equal(validatePatternSecret('0012').valid, false);
+  assert.equal(validateAppLockSecret('pattern', '0-1-2-3').valid, true);
+  assert.equal(validateAppLockSecret('pin', '1234').mode, 'pin');
+  assert.equal(validateAppLockSecret('nonsense', '1234').valid, false);
+});
+
+test('App Lock secrets are salted-hashed and never stored in plaintext', () => {
+  const pinHash = hashAppLockSecret('pin', '2468');
+  assert.notEqual(pinHash, '2468');
+  assert.equal(pinHash.includes('2468'), false);
+  assert.equal(verifyAppLockSecret('pin', '2468', pinHash), true);
+  assert.equal(verifyAppLockSecret('pin', '1357', pinHash), false);
+  assert.equal(verifyAppLockSecret('pattern', '0123', pinHash), false);
+  assert.equal(verifyAppLockSecret('pin', '2468', null), false);
+
+  const patternHash = hashAppLockSecret('pattern', '012345');
+  assert.equal(verifyAppLockSecret('pattern', '012345', patternHash), true);
+  assert.equal(verifyAppLockSecret('pattern', '543210', patternHash), false);
+
+  // Different secrets must not share a hash (salt is random per call).
+  assert.notEqual(hashAppLockSecret('pin', '2468'), hashAppLockSecret('pin', '2468'));
+});
+
+test('Database migrations are additive and preserve existing users and feature registry', () => {
+  const db = repoFile('server/db.ts');
+  assert.equal(/\bDROP\s+TABLE\b/i.test(db), false);
+  assert.equal(/\bDELETE\s+FROM\b/i.test(db), false);
+  assert.equal(/\bTRUNCATE\b/i.test(db), false);
+  assert.match(db, /CREATE TABLE IF NOT EXISTS users/);
+  assert.match(db, /CREATE TABLE IF NOT EXISTS auth_challenges/);
+  assert.match(db, /ALTER TABLE users ADD COLUMN phone_verification_status/);
+  assert.match(db, /ALTER TABLE users ADD COLUMN app_lock_enabled/);
+  assert.match(db, /ALTER TABLE users ADD COLUMN app_lock_mode/);
+
+  // Feature IDs remain intact in the 1,000-entry registry.
+  assert.equal(FEATURE_REGISTRY.length, 1000);
+  assert.equal(FEATURE_REGISTRY[0].id, 'MP-0001');
+  assert.equal(FEATURE_REGISTRY[999].id, 'MP-1000');
+});
+
+test('Passwordless Supabase sync never writes the generated profiles.username_lower column', () => {
+  const supabase = repoFile('server/supabase.ts');
+  const start = supabase.indexOf('export async function syncPasswordlessSupabaseAccount');
+  assert.ok(start > 0);
+  const end = supabase.indexOf('export async function registerPendingSupabaseAccount', start);
+  const fn = supabase.slice(start, end);
+  assert.match(fn, /phone_confirm: false/);
+  assert.match(fn, /phone_verification_status: 'unverified'/);
+  assert.match(fn, /profiles\?on_conflict=id/);
+  assert.doesNotMatch(fn, /username_lower\s*:/);
+  assert.match(fn, /username_lower is GENERATED ALWAYS/);
+});
