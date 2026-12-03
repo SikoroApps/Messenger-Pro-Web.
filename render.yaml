@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: messenger-pro-web
+    runtime: node
+    plan: starter
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/diagnostics/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATA_DIR
+        value: /var/data
+      - key: SESSION_SECRET
+        generateValue: true
+      # Set this to the exact public HTTPS URL after the service is created,
+      # e.g. https://messenger-pro-web.onrender.com. Passkey RP ID/origin
+      # validation fails closed without it.
+      - key: APP_URL
+        sync: false
+    disk:
+      name: messenger-data
+      mountPath: /var/data
+      sizeGB: 1

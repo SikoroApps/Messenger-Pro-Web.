@@ -41,7 +41,9 @@ import { detectDangerousPayload, scanAttachmentBuffer } from '../../server/scann
 import {
   bufferToBase64Url,
   generateWebAuthnChallenge,
+  resolveWebAuthnConfig,
   verifyWebAuthnAssertion,
+  verifyWebAuthnRegistration,
   verifyWebAuthnRegistrationClientData,
 } from '../../server/webauthn';
 import {
@@ -322,21 +324,133 @@ test('WebAuthn FIDO2 registration and ES256 assertion verification validate real
   assert.ok(challenge.length >= 32);
 
   const regClientData = bufferToBase64Url(Buffer.from(JSON.stringify({ type: 'webauthn.create', challenge, origin: 'http://localhost:3000' })));
-  assert.equal(verifyWebAuthnRegistrationClientData({ expectedChallenge: challenge, clientDataJsonB64u: regClientData }).ok, true);
   assert.equal(
-    verifyWebAuthnRegistrationClientData({ expectedChallenge: 'wrong-challenge', clientDataJsonB64u: regClientData }).ok,
+    verifyWebAuthnRegistrationClientData({
+      expectedChallenge: challenge,
+      clientDataJsonB64u: regClientData,
+      allowedOrigins: ['http://localhost:3000'],
+    }).ok,
+    true
+  );
+  assert.equal(
+    verifyWebAuthnRegistrationClientData({
+      expectedChallenge: 'wrong-challenge',
+      clientDataJsonB64u: regClientData,
+      allowedOrigins: ['http://localhost:3000'],
+    }).ok,
+    false
+  );
+  assert.equal(
+    verifyWebAuthnRegistrationClientData({
+      expectedChallenge: challenge,
+      clientDataJsonB64u: regClientData,
+      allowedOrigins: ['https://evil.example'],
+    }).ok,
     false
   );
 
+  // --- Minimal CBOR encoder used only to build a realistic "none" attestation.
+  const cborHead = (major: number, length: number): Buffer => {
+    if (length < 24) return Buffer.from([(major << 5) | length]);
+    if (length < 256) return Buffer.from([(major << 5) | 24, length]);
+    if (length < 65536) {
+      const b = Buffer.alloc(3);
+      b[0] = (major << 5) | 25;
+      b.writeUInt16BE(length, 1);
+      return b;
+    }
+    const b = Buffer.alloc(5);
+    b[0] = (major << 5) | 26;
+    b.writeUInt32BE(length, 1);
+    return b;
+  };
+  const cborText = (s: string) => Buffer.concat([cborHead(3, Buffer.byteLength(s)), Buffer.from(s)]);
+  const cborBytes = (b: Buffer) => Buffer.concat([cborHead(2, b.length), b]);
+  const cborUint = (n: number) => cborHead(0, n);
+  const cborNeg = (n: number) => cborHead(1, -1 - n);
+  const cborMap = (entries: Array<[Buffer, Buffer]>) =>
+    Buffer.concat([cborHead(5, entries.length), ...entries.flatMap(([k, v]) => [k, v])]);
+
   const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
   const spkiB64 = (publicKey.export({ format: 'der', type: 'spki' }) as Buffer).toString('base64');
+  const jwk = publicKey.export({ format: 'jwk' }) as { x?: string; y?: string };
+  const x = Buffer.from(jwk.x || '', 'base64url');
+  const y = Buffer.from(jwk.y || '', 'base64url');
+  const coseKey = cborMap([
+    [cborUint(1), cborUint(2)], // kty: EC2
+    [cborUint(3), cborNeg(-7)], // alg: ES256
+    [cborNeg(-1), cborUint(1)], // crv: P-256
+    [cborNeg(-2), cborBytes(x)],
+    [cborNeg(-3), cborBytes(y)],
+  ]);
+  const credentialId = crypto.randomBytes(16);
+  const credentialIdLength = Buffer.alloc(2);
+  credentialIdLength.writeUInt16BE(credentialId.length);
+  const authData = Buffer.concat([
+    crypto.createHash('sha256').update('localhost').digest(),
+    Buffer.from([0x41]), // user presence + attested credential data
+    Buffer.alloc(4), // sign count
+    Buffer.alloc(16), // AAGUID
+    credentialIdLength,
+    credentialId,
+    coseKey,
+  ]);
+  const attestationObject = cborMap([
+    [cborText('fmt'), cborText('none')],
+    [cborText('attStmt'), Buffer.from([0xa0])],
+    [cborText('authData'), cborBytes(authData)],
+  ]);
+
+  const registration = verifyWebAuthnRegistration({
+    expectedChallenge: challenge,
+    expectedRpId: 'localhost',
+    allowedOrigins: ['http://localhost:3000'],
+    clientDataJsonB64u: regClientData,
+    attestationObjectB64u: bufferToBase64Url(attestationObject),
+  });
+  assert.equal(registration.ok, true, registration.error);
+  assert.equal(registration.credentialId, bufferToBase64Url(credentialId));
+  assert.equal(registration.publicKeySpkiB64, spkiB64);
+  assert.equal(registration.signCount, 0);
+
+  // Attestation for a different RP ID must be rejected.
+  const wrongRpAuthData = Buffer.from(authData);
+  crypto.createHash('sha256').update('evil.example').digest().copy(wrongRpAuthData, 0);
+  const wrongRpAttestation = cborMap([
+    [cborText('fmt'), cborText('none')],
+    [cborText('attStmt'), Buffer.from([0xa0])],
+    [cborText('authData'), cborBytes(wrongRpAuthData)],
+  ]);
+  const wrongRp = verifyWebAuthnRegistration({
+    expectedChallenge: challenge,
+    expectedRpId: 'localhost',
+    allowedOrigins: ['http://localhost:3000'],
+    clientDataJsonB64u: regClientData,
+    attestationObjectB64u: bufferToBase64Url(wrongRpAttestation),
+  });
+  assert.equal(wrongRp.ok, false);
+
+  // Unsupported/forged attestation format is rejected rather than trusted.
+  const packedAttestation = cborMap([
+    [cborText('fmt'), cborText('packed')],
+    [cborText('attStmt'), Buffer.from([0xa0])],
+    [cborText('authData'), cborBytes(authData)],
+  ]);
+  const packed = verifyWebAuthnRegistration({
+    expectedChallenge: challenge,
+    expectedRpId: 'localhost',
+    allowedOrigins: ['http://localhost:3000'],
+    clientDataJsonB64u: regClientData,
+    attestationObjectB64u: bufferToBase64Url(packedAttestation),
+  });
+  assert.equal(packed.ok, false);
 
   const authChallenge = generateWebAuthnChallenge();
   const clientDataRaw = Buffer.from(JSON.stringify({ type: 'webauthn.get', challenge: authChallenge, origin: 'http://localhost:3000' }));
   const clientDataJsonB64u = bufferToBase64Url(clientDataRaw);
 
-  const buildAuthData = (flagsByte: number, counter: number) => {
-    const rpIdHash = crypto.createHash('sha256').update('localhost').digest();
+  const buildAuthData = (flagsByte: number, counter: number, rpId = 'localhost') => {
+    const rpIdHash = crypto.createHash('sha256').update(rpId).digest();
     const buf = Buffer.alloc(37);
     rpIdHash.copy(buf, 0);
     buf[32] = flagsByte;
@@ -355,18 +469,52 @@ test('WebAuthn FIDO2 registration and ES256 assertion verification validate real
 
   const okRes = verifyWebAuthnAssertion({
     expectedChallenge: authChallenge,
+    expectedRpId: 'localhost',
+    allowedOrigins: ['http://localhost:3000'],
     clientDataJsonB64u,
     authenticatorDataB64u: bufferToBase64Url(validAuthData),
     signatureB64u: validSig,
     publicKeySpkiB64: spkiB64,
     previousSignCount: 2,
   });
-  assert.equal(okRes.ok, true);
+  assert.equal(okRes.ok, true, okRes.error);
   assert.equal(okRes.newSignCount, 5);
+
+  // Reject an assertion from a different origin.
+  const evilClientData = Buffer.from(JSON.stringify({ type: 'webauthn.get', challenge: authChallenge, origin: 'https://evil.example' }));
+  const evilSig = signAssertion(validAuthData, evilClientData);
+  const evilOriginRes = verifyWebAuthnAssertion({
+    expectedChallenge: authChallenge,
+    expectedRpId: 'localhost',
+    allowedOrigins: ['http://localhost:3000'],
+    clientDataJsonB64u: bufferToBase64Url(evilClientData),
+    authenticatorDataB64u: bufferToBase64Url(validAuthData),
+    signatureB64u: evilSig,
+    publicKeySpkiB64: spkiB64,
+    previousSignCount: 2,
+  });
+  assert.equal(evilOriginRes.ok, false);
+
+  // Reject an assertion whose authenticator data is bound to another RP ID.
+  const wrongRpAssertionData = buildAuthData(0x01, 6, 'evil.example');
+  const wrongRpSig = signAssertion(wrongRpAssertionData, clientDataRaw);
+  const wrongRpRes = verifyWebAuthnAssertion({
+    expectedChallenge: authChallenge,
+    expectedRpId: 'localhost',
+    allowedOrigins: ['http://localhost:3000'],
+    clientDataJsonB64u,
+    authenticatorDataB64u: bufferToBase64Url(wrongRpAssertionData),
+    signatureB64u: wrongRpSig,
+    publicKeySpkiB64: spkiB64,
+    previousSignCount: 2,
+  });
+  assert.equal(wrongRpRes.ok, false);
 
   // Reject cloned / non-incrementing counter
   const cloneRes = verifyWebAuthnAssertion({
     expectedChallenge: authChallenge,
+    expectedRpId: 'localhost',
+    allowedOrigins: ['http://localhost:3000'],
     clientDataJsonB64u,
     authenticatorDataB64u: bufferToBase64Url(validAuthData),
     signatureB64u: validSig,
@@ -380,6 +528,8 @@ test('WebAuthn FIDO2 registration and ES256 assertion verification validate real
   const noUpSig = signAssertion(noUpData, clientDataRaw);
   const noUpRes = verifyWebAuthnAssertion({
     expectedChallenge: authChallenge,
+    expectedRpId: 'localhost',
+    allowedOrigins: ['http://localhost:3000'],
     clientDataJsonB64u,
     authenticatorDataB64u: bufferToBase64Url(noUpData),
     signatureB64u: noUpSig,
@@ -391,6 +541,8 @@ test('WebAuthn FIDO2 registration and ES256 assertion verification validate real
   // Reject tampered signature
   const badSigRes = verifyWebAuthnAssertion({
     expectedChallenge: authChallenge,
+    expectedRpId: 'localhost',
+    allowedOrigins: ['http://localhost:3000'],
     clientDataJsonB64u,
     authenticatorDataB64u: bufferToBase64Url(buildAuthData(0x01, 7)),
     signatureB64u: validSig,
@@ -398,6 +550,41 @@ test('WebAuthn FIDO2 registration and ES256 assertion verification validate real
     previousSignCount: 2,
   });
   assert.equal(badSigRes.ok, false);
+});
+
+test('WebAuthn relying-party config requires explicit origins and never wildcards preview hosts', () => {
+  const unconfigured = resolveWebAuthnConfig({});
+  assert.equal(unconfigured.rpId, 'localhost');
+  assert.equal(unconfigured.originConfigured, false);
+  assert.deepEqual(unconfigured.origins, ['http://localhost:3000']);
+
+  const configured = resolveWebAuthnConfig({
+    APP_URL: 'https://messenger.example.com',
+    WEBAUTHN_ORIGINS: 'https://preview.messenger.example.com',
+  });
+  assert.equal(configured.rpId, 'messenger.example.com');
+  assert.equal(configured.originConfigured, true);
+  assert.ok(configured.origins.includes('https://messenger.example.com'));
+  assert.ok(configured.origins.includes('https://preview.messenger.example.com'));
+
+  const crossDomain = resolveWebAuthnConfig({
+    APP_URL: 'https://messenger.example.com',
+    WEBAUTHN_ORIGINS: 'https://evil.example.com',
+  });
+  assert.equal(crossDomain.origins.includes('https://evil.example.com'), false);
+
+  // Plain HTTP is accepted only for loopback development, never for a public host.
+  const insecure = resolveWebAuthnConfig({ APP_URL: 'http://messenger.example.com' });
+  assert.equal(insecure.originConfigured, false);
+  assert.equal(insecure.origins.includes('http://messenger.example.com'), false);
+
+  const wildcard = resolveWebAuthnConfig({ WEBAUTHN_ORIGINS: '*', APP_URL: '' });
+  assert.equal(wildcard.origins.includes('*'), false);
+
+  const render = resolveWebAuthnConfig({ RENDER_EXTERNAL_URL: 'https://messenger-pro.onrender.com' });
+  assert.equal(render.rpId, 'messenger-pro.onrender.com');
+  assert.equal(render.originConfigured, true);
+  assert.deepEqual(render.origins, ['https://messenger-pro.onrender.com']);
 });
 
 test('Supabase config detection, identity conflict checks, and unconfigured health probe fail cleanly without leaking secrets', async () => {
@@ -1040,4 +1227,108 @@ test('Session issuance marks new devices trusted and bind access tokens to the s
   assert.match(passkey, /consumeAuthChallenge/);
   assert.match(passkey, /UPDATE webauthn_credentials SET sign_count/);
   assert.match(passkey, /issueSessionAndTokens/);
+});
+
+test('Passkey registration verifies attestation server-side and never trusts a client-supplied SPKI', () => {
+  const server = repoFile('server.ts');
+  const webauthn = repoFile('server/webauthn.ts');
+
+  assert.match(webauthn, /export function verifyWebAuthnRegistration/);
+  assert.match(webauthn, /Attested credential data flag not set/);
+  assert.match(webauthn, /WebAuthn relying-party ID mismatch/);
+  assert.match(webauthn, /clientDataOriginIsValid/);
+  assert.match(webauthn, /only self-attestation/);
+
+  const newAccountStart = server.indexOf("app.post('/api/auth/registration/verify'");
+  const newAccountEnd = server.indexOf("app.post('/api/auth/login/options'", newAccountStart);
+  const newAccount = server.slice(newAccountStart, newAccountEnd);
+  assert.match(newAccount, /verifyWebAuthnRegistration\(/);
+  assert.match(newAccount, /attestationObjectB64u/);
+  assert.doesNotMatch(newAccount, /publicKeySpkiB64\s*[?:]/);
+  assert.match(newAccount, /registration\.credentialId/);
+  assert.match(newAccount, /registration\.publicKeySpkiB64/);
+
+  const enrollStart = server.indexOf("app.post('/api/auth/webauthn/register-verify'");
+  const enrollEnd = server.indexOf("app.post('/api/auth/webauthn/auth-options'", enrollStart);
+  const enroll = server.slice(enrollStart, enrollEnd);
+  assert.match(enroll, /requireAuth/);
+  assert.match(enroll, /verifyWebAuthnRegistration\(/);
+  assert.match(enroll, /attestationObjectB64u/);
+  assert.doesNotMatch(enroll, /publicKeySpkiB64\s*[?:]/);
+  assert.match(enroll, /SELECT 1 FROM webauthn_credentials WHERE credential_id = \?/);
+  // Existing-account migration is additive: enroll a passkey, never rewrite/delete the user.
+  assert.match(enroll, /INSERT INTO webauthn_credentials/);
+  assert.doesNotMatch(enroll, /DELETE FROM users|UPDATE users|DELETE FROM webauthn_credentials/);
+});
+
+test('SQLite storage is DATA_DIR-configurable and health reports persistence evidence', () => {
+  const db = repoFile('server/db.ts');
+  assert.match(db, /process\.env\.DATA_DIR/);
+  assert.match(db, /export const DATA_DIR/);
+  assert.match(db, /path\.resolve\(configuredDataDir\)/);
+
+  const server = repoFile('server.ts');
+  const healthStart = server.indexOf("app.get('/api/diagnostics/health'");
+  const healthEnd = server.indexOf('});', server.indexOf('timestamp:', healthStart)) + 3;
+  const health = server.slice(healthStart, healthEnd);
+  assert.match(health, /storage:/);
+  assert.match(health, /dataDirConfigured/);
+  assert.match(health, /writable/);
+  assert.match(health, /webauthn:/);
+  assert.match(health, /rpId: webauthnConfig\.rpId/);
+});
+
+test('Phone discovery defaults away from everyone and name searches never leak phone numbers', () => {
+  const server = repoFile('server.ts');
+  assert.match(server, /discoverable_by_phone: 'contacts'/);
+  assert.doesNotMatch(server, /discoverable_by_phone: 'everyone'/);
+  assert.match(server, /discoverable_by_phone \|\| 'nobody'/);
+
+  const discoverStart = server.indexOf("app.get('/api/users/discover'");
+  const discoverEnd = server.indexOf("app.post('/api/contacts'", discoverStart);
+  const discover = server.slice(discoverStart, discoverEnd);
+  assert.match(discover, /if \(!rawQ\)/);
+  assert.match(discover, /canViewerDiscoverTargetByPhone/);
+  assert.match(discover, /matchedByPhone \? \{ phone_e164 \} : \{\}/);
+  assert.doesNotMatch(discover, /return true;/);
+
+  // Address-book hash matching is separate from public phone discovery.
+  const matchStart = server.indexOf("app.post('/api/contacts/match-hashes'");
+  const matchEnd = server.indexOf("app.get('/api/users/discover'", matchStart);
+  const match = server.slice(matchStart, matchEnd);
+  assert.match(match, /discoverable_by_contacts_match/);
+  assert.doesNotMatch(match, /canViewerDiscoverTargetByPhone/);
+});
+
+test('Production deployment docs and CI explicitly require persistent storage and WebAuthn config', () => {
+  const readme = repoFile('README.md');
+  const env = repoFile('.env.example');
+  const ci = repoFile('.github/workflows/ci.yml');
+  const render = repoFile('render.yaml');
+
+  assert.match(readme, /persistent disk/i);
+  assert.match(readme, /DATA_DIR=\/var\/data/);
+  assert.match(readme, /not claimed to be deployed/i);
+  assert.match(env, /DATA_DIR=/);
+  assert.match(env, /APP_URL=/);
+  assert.match(env, /WEBAUTHN_RP_ID=/);
+
+  assert.match(ci, /runs-on: ubuntu-latest/);
+  assert.match(ci, /npm ci/);
+  assert.match(ci, /npm test/);
+  assert.match(ci, /npx tsc --noEmit/);
+  assert.match(ci, /npm run build/);
+  assert.match(ci, /scripts\/auth-smoke\.mjs/);
+
+  const smoke = repoFile('scripts/auth-smoke.mjs');
+  assert.match(smoke, /api\/diagnostics\/health/);
+  assert.match(smoke, /api\/auth\/registration\/verify/);
+  assert.match(smoke, /api\/auth\/login\/passkey/);
+  assert.match(smoke, /device-approvals/);
+  assert.match(smoke, /app-lock/);
+  assert.match(smoke, /survived restart/);
+
+  assert.match(render, /mountPath: \/var\/data/);
+  assert.match(render, /key: DATA_DIR/);
+  assert.match(render, /key: APP_URL/);
 });

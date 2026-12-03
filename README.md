@@ -20,6 +20,25 @@ npm run build   # Builds production frontend bundle
 - `GEMINI_API_KEY`: Enables server-side AI Assistant, smart replies, summarization, translation, and task extraction.
 - `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`: Optional Supabase cloud deployment targets.
 - `SESSION_SECRET`: Server-side HMAC token signing secret.
+- `APP_URL`: Exact public HTTPS origin (for example `https://messenger-pro.onrender.com`). Required in production for passkey RP ID / origin validation unless the platform provides `RENDER_EXTERNAL_URL` (Render does).
+- `WEBAUTHN_RP_ID`, `WEBAUTHN_ORIGINS`: Optional explicit WebAuthn relying-party ID and comma-separated extra origins. Wildcards are rejected.
+- `DATA_DIR`: Directory for `messenger.db`, its WAL files, and `uploads/`. Defaults to `./data`.
+
+## Render Deployment & Persistent SQLite
+Render's default container filesystem is **ephemeral**: a deploy or restart wipes it. To keep accounts, sessions, and uploads, attach a persistent disk and point `DATA_DIR` at it. This repository includes a `render.yaml` blueprint with the following, but the service is **not claimed to be deployed** until a deployment is actually observed:
+
+- Disk: name `messenger-data`, mount path `/var/data`, size 1 GB.
+- Environment: `DATA_DIR=/var/data`, `NODE_ENV=production`, generated `SESSION_SECRET`, and `APP_URL` set to the exact public HTTPS URL.
+- Health check path: `/api/diagnostics/health`.
+
+Manual Render setup if not using the blueprint:
+1. Create a Web Service from this repo (Node runtime, build `npm ci && npm run build`, start `npm start`).
+2. Add a persistent disk mounted at `/var/data`.
+3. Set `DATA_DIR=/var/data`, `APP_URL=https://<service>.onrender.com`, and `SESSION_SECRET=<long-random-value>`.
+4. Deploy, then confirm `GET /api/diagnostics/health` reports `storage.dataDirConfigured: true`, the expected `storage.dataDir`, `storage.writable: true`, the expected `commit`, and `webauthn.rpId` matching the public host.
+5. Restart the service and confirm the same `userCount` and a still-valid session, proving the database survived.
+
+If the disk or `DATA_DIR` is missing, the app still runs but SQLite persistence is explicitly **not** durable across deploys.
 
 ## Honest Implementation & Verification Disclosure
 - **Verified in runtime**: Phone + passkey registration, phone lookup plus passkey sign-in, single-use trusted-device approval (5-minute expiry, authenticated approver bound to the account), session & refresh token rotation, privacy-preserving SHA-256 contact matching with discoverability privacy toggles, two-account real-time WebSocket messaging, read/delivered receipts, reactions/editing/deletion, file upload with signed download URLs, groups & communities, status & social feed, tasks/notes/events, optional App Lock (PIN or 3x3 pattern, off by default), backups, diagnostics, and 1,000-feature registry tracking.

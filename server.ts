@@ -6,10 +6,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
 import { createServer as createViteServer } from 'vite';
-import { db, initSchema, seedIfEmpty, newId, UPLOAD_DIR } from './server/db';
+import { db, initSchema, seedIfEmpty, newId, UPLOAD_DIR, DATA_DIR } from './server/db';
 import { buildIceConfiguration, getSanitizedIceStatus, probeTurnRelay } from './server/ice';
 import { scanAttachmentBuffer } from './server/scanner';
-import { generateWebAuthnChallenge, verifyWebAuthnAssertion, verifyWebAuthnRegistrationClientData } from './server/webauthn';
+import {
+  generateWebAuthnChallenge,
+  resolveWebAuthnConfig,
+  verifyWebAuthnAssertion,
+  verifyWebAuthnRegistration,
+} from './server/webauthn';
 import {
   deleteSupabaseAccount,
   isSupabaseConfigured,
@@ -71,6 +76,16 @@ seedIfEmpty();
 const app = express();
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '20mb' }));
+
+// WebAuthn relying-party configuration is resolved once at startup. Production
+// must set APP_URL (e.g. https://messenger.example.com) so that RP ID and origin
+// checks are exact; we never accept "*" or arbitrary request headers as origins.
+const webauthnConfig = resolveWebAuthnConfig(process.env);
+if (process.env.NODE_ENV === 'production' && !webauthnConfig.originConfigured) {
+  console.warn(
+    '[webauthn] APP_URL/WEBAUTHN_ORIGINS is not set; passkey registration and sign-in will fail closed in production.'
+  );
+}
 
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws' });
@@ -259,7 +274,7 @@ function defaultPrivacySettings() {
     typing_indicators: true,
     group_invites: 'contacts',
     phone_visibility: 'contacts',
-    discoverable_by_phone: 'everyone',
+    discoverable_by_phone: 'contacts',
     discoverable_by_contacts_match: true,
   };
 }
@@ -699,7 +714,9 @@ app.post('/api/auth/registration/options', (req, res) => {
   res.json({
     challenge,
     challengeToken,
-    rp: { name: 'Messenger Pro' },
+    rp: { id: webauthnConfig.rpId, name: webauthnConfig.rpName },
+    rpId: webauthnConfig.rpId,
+    origin: webauthnConfig.origins[0],
     user: {
       id: `registration_${crypto.randomBytes(12).toString('hex')}`,
       name: phone.e164,
@@ -716,7 +733,7 @@ app.post('/api/auth/registration/verify', async (req, res) => {
   const {
     challengeToken,
     credentialId,
-    publicKeySpkiB64,
+    attestationObjectB64u,
     clientDataJsonB64u,
     deviceLabel = 'Device passkey',
     deviceName = 'Web Browser',
@@ -737,22 +754,25 @@ app.post('/api/auth/registration/verify', async (req, res) => {
     res.status(401).json({ error: 'Registration challenge mismatch.' });
     return;
   }
-  if (!credentialId || !publicKeySpkiB64 || !clientDataJsonB64u) {
-    res.status(400).json({ error: 'Missing passkey credential fields.' });
+  if (!attestationObjectB64u || !clientDataJsonB64u) {
+    res.status(400).json({ error: 'Missing passkey attestation fields.' });
     return;
   }
-  const clientData = verifyWebAuthnRegistrationClientData({
+  const registration = verifyWebAuthnRegistration({
     expectedChallenge: String(token.challenge),
+    expectedRpId: webauthnConfig.rpId,
+    allowedOrigins: webauthnConfig.origins,
     clientDataJsonB64u: String(clientDataJsonB64u),
+    attestationObjectB64u: String(attestationObjectB64u),
   });
-  if (!clientData.ok) {
-    res.status(400).json({ error: clientData.error || 'Passkey registration verification failed.' });
+  if (!registration.ok || !registration.credentialId || !registration.publicKeySpkiB64) {
+    res.status(400).json({ error: registration.error || 'Passkey registration verification failed.' });
     return;
   }
-  try {
-    crypto.createPublicKey({ key: Buffer.from(String(publicKeySpkiB64), 'base64'), format: 'der', type: 'spki' });
-  } catch {
-    res.status(400).json({ error: 'Invalid passkey public key encoding.' });
+  const verifiedCredentialId = registration.credentialId;
+  const verifiedPublicKeySpki = registration.publicKeySpkiB64;
+  if (credentialId && String(credentialId) !== verifiedCredentialId) {
+    res.status(400).json({ error: 'Passkey credential ID does not match the attested authenticator data.' });
     return;
   }
 
@@ -766,7 +786,7 @@ app.post('/api/auth/registration/verify', async (req, res) => {
     });
     return;
   }
-  const credentialTaken = db.prepare('SELECT 1 FROM webauthn_credentials WHERE credential_id = ?').get(String(credentialId));
+  const credentialTaken = db.prepare('SELECT 1 FROM webauthn_credentials WHERE credential_id = ?').get(verifiedCredentialId);
   if (credentialTaken) {
     res.status(409).json({ error: 'This passkey is already registered to another account.' });
     return;
@@ -834,7 +854,7 @@ app.post('/api/auth/registration/verify', async (req, res) => {
       db.prepare(`
         INSERT INTO webauthn_credentials (id, user_id, credential_id, public_key_spki, sign_count, device_label, created_at)
         VALUES (?, ?, ?, ?, 0, ?, ?)
-      `).run(newId('wa'), userId, String(credentialId), String(publicKeySpkiB64), String(deviceLabel).slice(0, 64), now);
+      `).run(newId('wa'), userId, verifiedCredentialId, verifiedPublicKeySpki, String(deviceLabel).slice(0, 64), now);
     })();
   } catch (err) {
     if (supabaseUserId) await deleteSupabaseAccount(supabaseUserId).catch(() => undefined);
@@ -920,6 +940,8 @@ app.post('/api/auth/login/options', (req, res) => {
     methods,
     challenge: challenge || undefined,
     challengeToken: challengeToken || undefined,
+    rpId: webauthnConfig.rpId,
+    origin: webauthnConfig.origins[0],
     allowCredentials: passkeys.map((c) => c.credential_id),
     limitationNotice: methods.deviceApproval
       ? 'Approve on an already signed-in trusted device. This request expires in 5 minutes and can be used once.'
@@ -979,6 +1001,8 @@ app.post('/api/auth/login/passkey', (req, res) => {
   }
   const assertion = verifyWebAuthnAssertion({
     expectedChallenge: String(token.challenge),
+    expectedRpId: webauthnConfig.rpId,
+    allowedOrigins: webauthnConfig.origins,
     clientDataJsonB64u: String(clientDataJsonB64u ?? ''),
     authenticatorDataB64u: String(authenticatorDataB64u ?? ''),
     signatureB64u: String(signatureB64u ?? ''),
@@ -1698,17 +1722,19 @@ app.post('/api/auth/webauthn/register-options', requireAuth, (req: AuthedRequest
   res.json({
     challenge,
     challengeToken,
-    rp: { name: 'Messenger Pro' },
+    rp: { id: webauthnConfig.rpId, name: webauthnConfig.rpName },
+    rpId: webauthnConfig.rpId,
+    origin: webauthnConfig.origins[0],
     user: { id: user.id, name: user.phone_e164, displayName: user.display_name || user.phone_e164 },
     excludeCredentials: existing.map((c) => c.credential_id),
   });
 });
 
 app.post('/api/auth/webauthn/register-verify', requireAuth, (req: AuthedRequest, res) => {
-  const { challengeToken, credentialId, publicKeySpkiB64, clientDataJsonB64u, deviceLabel = 'Biometric Passkey' } = req.body as {
+  const { challengeToken, credentialId, attestationObjectB64u, clientDataJsonB64u, deviceLabel = 'Biometric Passkey' } = req.body as {
     challengeToken?: string;
     credentialId?: string;
-    publicKeySpkiB64?: string;
+    attestationObjectB64u?: string;
     clientDataJsonB64u?: string;
     deviceLabel?: string;
   };
@@ -1728,23 +1754,30 @@ app.post('/api/auth/webauthn/register-verify', requireAuth, (req: AuthedRequest,
     res.status(401).json({ error: 'WebAuthn registration challenge expired or already used.' });
     return;
   }
-  if (!credentialId || !publicKeySpkiB64 || !clientDataJsonB64u) {
-    res.status(400).json({ error: 'Missing credentialId, publicKeySpkiB64, or clientDataJsonB64u.' });
+  if (!attestationObjectB64u || !clientDataJsonB64u) {
+    res.status(400).json({ error: 'Missing attestationObjectB64u or clientDataJsonB64u.' });
     return;
   }
-  const check = verifyWebAuthnRegistrationClientData({
+  const verified = verifyWebAuthnRegistration({
     expectedChallenge: String(verifiedToken.challenge),
+    expectedRpId: webauthnConfig.rpId,
+    allowedOrigins: webauthnConfig.origins,
     clientDataJsonB64u,
+    attestationObjectB64u,
   });
-  if (!check.ok) {
-    res.status(400).json({ error: check.error || 'WebAuthn registration verification failed.' });
+  if (!verified.ok || !verified.credentialId || !verified.publicKeySpkiB64) {
+    res.status(400).json({ error: verified.error || 'WebAuthn registration verification failed.' });
     return;
   }
-
-  try {
-    crypto.createPublicKey({ key: Buffer.from(publicKeySpkiB64, 'base64'), format: 'der', type: 'spki' });
-  } catch {
-    res.status(400).json({ error: 'Invalid SPKI public key encoding.' });
+  if (credentialId && String(credentialId) !== verified.credentialId) {
+    res.status(400).json({ error: 'Passkey credential ID does not match the attested authenticator data.' });
+    return;
+  }
+  const taken = db
+    .prepare('SELECT 1 FROM webauthn_credentials WHERE credential_id = ?')
+    .get(verified.credentialId);
+  if (taken) {
+    res.status(409).json({ error: 'This passkey is already enrolled on an account.' });
     return;
   }
   const consumed = consumeAuthChallenge(String(verifiedToken.challengeId), 'webauthn_register');
@@ -1757,11 +1790,29 @@ app.post('/api/auth/webauthn/register-verify', requireAuth, (req: AuthedRequest,
   const now = new Date().toISOString();
   db.prepare(`
     INSERT INTO webauthn_credentials (id, user_id, credential_id, public_key_spki, sign_count, device_label, created_at)
-    VALUES (?, ?, ?, ?, 0, ?, ?)
-  `).run(id, req.auth!.userId, String(credentialId), String(publicKeySpkiB64), String(deviceLabel).slice(0, 64), now);
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    req.auth!.userId,
+    verified.credentialId,
+    verified.publicKeySpkiB64,
+    verified.signCount ?? 0,
+    String(deviceLabel).slice(0, 64),
+    now
+  );
+
+  logAuthEvent(req.auth!.userId, '', 'passkey_enrolled_existing_account', req.ip || '127.0.0.1', 0, {
+    credentialId: verified.credentialId,
+  });
 
   res.status(201).json({
-    credential: { id, credential_id: credentialId, device_label: String(deviceLabel).slice(0, 64), sign_count: 0, created_at: now },
+    credential: {
+      id,
+      credential_id: verified.credentialId,
+      device_label: String(deviceLabel).slice(0, 64),
+      sign_count: verified.signCount ?? 0,
+      created_at: now,
+    },
   });
 });
 
@@ -1786,6 +1837,8 @@ app.post('/api/auth/webauthn/auth-options', requireAuth, (req: AuthedRequest, re
   res.json({
     challenge,
     challengeToken,
+    rpId: webauthnConfig.rpId,
+    origin: webauthnConfig.origins[0],
     allowCredentials: existing.map((c) => c.credential_id),
   });
 });
@@ -1825,6 +1878,8 @@ app.post('/api/auth/webauthn/auth-verify', requireAuth, (req: AuthedRequest, res
   }
   const assertion = verifyWebAuthnAssertion({
     expectedChallenge: String(verifiedToken.challenge),
+    expectedRpId: webauthnConfig.rpId,
+    allowedOrigins: webauthnConfig.origins,
     clientDataJsonB64u: String(clientDataJsonB64u ?? ''),
     authenticatorDataB64u: String(authenticatorDataB64u ?? ''),
     signatureB64u: String(signatureB64u ?? ''),
@@ -1882,7 +1937,7 @@ app.get('/api/contacts', requireAuth, (req: AuthedRequest, res) => {
 
 function canViewerDiscoverTargetByPhone(targetUserId: string, viewerUserId: string): boolean {
   const targetSettings = getSettingsForUser(targetUserId);
-  const scope = targetSettings.privacy.discoverable_by_phone || 'everyone';
+  const scope = targetSettings.privacy.discoverable_by_phone || 'nobody';
   if (scope === 'nobody') return false;
   const blocked = db
     .prepare('SELECT 1 FROM contacts WHERE owner_id = ? AND contact_user_id = ? AND is_blocked = 1')
@@ -1951,7 +2006,9 @@ app.post('/api/contacts/match-hashes', requireAuth, (req: AuthedRequest, res) =>
     if (!hashSet.has(candHash)) continue;
     const settings = getSettingsForUser(cand.id);
     if (settings.privacy.discoverable_by_contacts_match === false) continue;
-    if (!canViewerDiscoverTargetByPhone(cand.id, req.auth!.userId)) continue;
+    // This endpoint only matches hashes the authenticated viewer supplied from
+    // their own address book; it does not expose unknown phone numbers. The
+    // separate discoverable_by_phone scope governs phone-number search.
     matches.push({
       id: cand.id,
       display_name: cand.display_name,
@@ -1969,7 +2026,12 @@ app.post('/api/contacts/match-hashes', requireAuth, (req: AuthedRequest, res) =>
 
 app.get('/api/users/discover', requireAuth, (req: AuthedRequest, res) => {
   const rawQ = String(req.query.q ?? '').trim();
+  if (!rawQ) {
+    res.json({ users: [] });
+    return;
+  }
   const q = `%${rawQ}%`;
+  const phoneDigitsQuery = rawQ.replace(/\D/g, '');
   const rows = db
     .prepare(`
       SELECT id, phone_e164, username, display_name, bio, avatar_url, presence_status, verified, public_key, last_login_at
@@ -1980,15 +2042,27 @@ app.get('/api/users/discover', requireAuth, (req: AuthedRequest, res) => {
     `)
     .all(req.auth!.userId, q, q, q) as Array<Record<string, unknown>>;
 
-  const filtered = rows
-    .filter((r) => {
-      const matchedByPhone = String(r.phone_e164).includes(rawQ.replace(/[\s()-]/g, '')) && !String(r.username || '').includes(rawQ.toLowerCase());
-      if (matchedByPhone) {
-        return canViewerDiscoverTargetByPhone(String(r.id), req.auth!.userId);
-      }
-      return true;
-    })
-    .map((r) => ({ ...r, verified: Boolean(r.verified) }));
+  const filtered = rows.flatMap((r) => {
+    const phoneDigits = String(r.phone_e164 || '').replace(/\D/g, '');
+    const matchedByPhone =
+      phoneDigitsQuery.length >= 4 &&
+      phoneDigits.includes(phoneDigitsQuery) &&
+      !String(r.username || '').toLowerCase().includes(rawQ.replace(/^@/, '').toLowerCase());
+    if (matchedByPhone && !canViewerDiscoverTargetByPhone(String(r.id), req.auth!.userId)) {
+      return [];
+    }
+    const { phone_e164, ...rest } = r;
+    return [
+      {
+        ...rest,
+        verified: Boolean(r.verified),
+        // Only echo the phone number back when the search itself was a phone
+        // match that the target's privacy scope permits. Name/username matches
+        // never reveal a phone number.
+        ...(matchedByPhone ? { phone_e164 } : {}),
+      },
+    ];
+  });
 
   res.json({ users: filtered });
 });
@@ -3433,12 +3507,29 @@ app.get('/api/registry', (_req, res) => {
 app.get('/api/diagnostics/health', (_req, res) => {
   const dbCheck = db.prepare('SELECT COUNT(*) as users FROM users').get() as { users: number };
   const quarantineCount = (db.prepare('SELECT COUNT(*) as cnt FROM quarantined_hashes').get() as { cnt: number }).cnt;
+  let dataDirWritable = false;
+  try {
+    fs.accessSync(DATA_DIR, fs.constants.W_OK);
+    dataDirWritable = true;
+  } catch {
+    dataDirWritable = false;
+  }
   res.json({
     status: 'healthy',
     database: 'sqlite_wal_connected',
     userCount: dbCheck.users,
     websocketConnections: Array.from(userSockets.values()).reduce((sum, s) => sum + s.size, 0),
     quarantinedHashCount: quarantineCount,
+    storage: {
+      dataDir: DATA_DIR,
+      dataDirConfigured: Boolean(process.env.DATA_DIR?.trim()),
+      writable: dataDirWritable,
+    },
+    webauthn: {
+      rpId: webauthnConfig.rpId,
+      origins: webauthnConfig.origins,
+      explicitlyConfigured: webauthnConfig.originConfigured,
+    },
     integrations: {
       internetOnlyAuth: true,
       mandatorySmsCost: false,

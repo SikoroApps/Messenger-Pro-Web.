@@ -639,7 +639,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         const opts = await apiFetch<{
                           challenge: string;
                           challengeToken: string;
-                          rp: { name: string };
+                          rp: { id?: string; name: string };
+                          rpId?: string;
                           user: { id: string; name: string; displayName: string };
                           excludeCredentials: string[];
                         }>('/api/auth/webauthn/register-options', { method: 'POST' });
@@ -647,6 +648,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         const created = await createBrowserPasskey({
                           challenge: opts.challenge,
                           rpName: opts.rp.name,
+                          rpId: opts.rp.id || opts.rpId,
                           userId: opts.user.id,
                           userName: opts.user.name,
                           displayName: opts.user.displayName,
@@ -657,7 +659,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                           body: JSON.stringify({
                             challengeToken: opts.challengeToken,
                             credentialId: created.credentialId,
-                            publicKeySpkiB64: created.publicKeySpkiB64,
+                            attestationObjectB64u: created.attestationObjectB64u,
                             clientDataJsonB64u: created.clientDataJsonB64u,
                             deviceLabel: passkeyLabel.trim() || 'Biometric Passkey',
                           }),

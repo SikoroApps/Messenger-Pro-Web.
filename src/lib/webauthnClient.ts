@@ -34,13 +34,14 @@ export function isWebAuthnSupported(): boolean {
 export async function createBrowserPasskey(options: {
   challenge: string;
   rpName: string;
+  rpId?: string;
   userId: string;
   userName: string;
   displayName: string;
   excludeCredentials?: string[];
 }): Promise<{
   credentialId: string;
-  publicKeySpkiB64: string;
+  attestationObjectB64u: string;
   clientDataJsonB64u: string;
 }> {
   if (!isWebAuthnSupported()) {
@@ -48,13 +49,14 @@ export async function createBrowserPasskey(options: {
   }
   const publicKey: PublicKeyCredentialCreationOptions = {
     challenge: base64UrlToUint8Array(options.challenge) as BufferSource,
-    rp: { name: options.rpName, id: window.location.hostname },
+    rp: { name: options.rpName, id: options.rpId || window.location.hostname },
     user: {
       id: new TextEncoder().encode(options.userId),
       name: options.userName,
       displayName: options.displayName,
     },
     pubKeyCredParams: [{ type: 'public-key', alg: -7 }], // ES256 P-256
+    attestation: 'none',
     authenticatorSelection: {
       userVerification: 'preferred',
       residentKey: 'preferred',
@@ -70,20 +72,17 @@ export async function createBrowserPasskey(options: {
   if (!cred) {
     throw new Error('Biometric passkey creation was cancelled.');
   }
-  const resp = cred.response as AuthenticatorAttestationResponse & { getPublicKey?: () => ArrayBuffer | null };
-  const spki = typeof resp.getPublicKey === 'function' ? resp.getPublicKey() : null;
-  if (!spki) {
-    throw new Error('Browser did not expose SPKI public key for WebAuthn verification.');
-  }
+  const resp = cred.response as AuthenticatorAttestationResponse;
   return {
     credentialId: arrayBufferToBase64Url(cred.rawId),
-    publicKeySpkiB64: arrayBufferToBase64(spki),
+    attestationObjectB64u: arrayBufferToBase64Url(resp.attestationObject),
     clientDataJsonB64u: arrayBufferToBase64Url(resp.clientDataJSON),
   };
 }
 
 export async function signBrowserPasskeyAssertion(options: {
   challenge: string;
+  rpId?: string;
   allowCredentials: string[];
 }): Promise<{
   credentialId: string;
@@ -96,7 +95,7 @@ export async function signBrowserPasskeyAssertion(options: {
   }
   const publicKey: PublicKeyCredentialRequestOptions = {
     challenge: base64UrlToUint8Array(options.challenge) as BufferSource,
-    rpId: window.location.hostname,
+    rpId: options.rpId || window.location.hostname,
     allowCredentials: options.allowCredentials.map((id) => ({
       type: 'public-key',
       id: base64UrlToUint8Array(id) as BufferSource,

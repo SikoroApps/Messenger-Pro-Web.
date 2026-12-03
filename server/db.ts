@@ -3,7 +3,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const configuredDataDir = process.env.DATA_DIR?.trim();
+export const DATA_DIR = configuredDataDir
+  ? path.resolve(configuredDataDir)
+  : path.resolve(process.cwd(), 'data');
 export const UPLOAD_DIR = path.resolve(DATA_DIR, 'uploads');
 
 if (!fs.existsSync(DATA_DIR)) {

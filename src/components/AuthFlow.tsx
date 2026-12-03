@@ -65,6 +65,7 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
   const [passkeyLoginOptions, setPasskeyLoginOptions] = useState<{
     challengeToken: string;
     challenge: string;
+    rpId?: string;
     allowCredentials: string[];
   } | null>(null);
 
@@ -116,7 +117,8 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
       const options = await apiFetch<{
         challenge: string;
         challengeToken: string;
-        rp: { name: string };
+        rp: { id?: string; name: string };
+        rpId?: string;
         user: { id: string; name: string; displayName: string };
         excludeCredentials: string[];
         phoneVerificationNotice: string;
@@ -128,6 +130,7 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
       const created = await createBrowserPasskey({
         challenge: options.challenge,
         rpName: options.rp.name,
+        rpId: options.rp.id || options.rpId,
         userId: options.user.id,
         userName: options.user.name,
         displayName: options.user.displayName || phoneE164,
@@ -141,7 +144,7 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
           body: JSON.stringify({
             challengeToken: options.challengeToken,
             credentialId: created.credentialId,
-            publicKeySpkiB64: created.publicKeySpkiB64,
+            attestationObjectB64u: created.attestationObjectB64u,
             clientDataJsonB64u: created.clientDataJsonB64u,
             deviceLabel: `${navigator.platform || 'Device'} passkey`,
             ...deviceInfo(),
@@ -168,6 +171,7 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
         methods: LoginMethods;
         challenge?: string;
         challengeToken?: string;
+        rpId?: string;
         allowCredentials?: string[];
         limitationNotice?: string;
         error?: string;
@@ -188,6 +192,7 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
           ? {
               challenge: res.challenge,
               challengeToken: res.challengeToken,
+              rpId: res.rpId,
               allowCredentials: res.allowCredentials || [],
             }
           : null;
@@ -205,7 +210,7 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
   };
 
   const handlePasskeyLogin = async (
-    overrideOptions?: { challenge: string; challengeToken: string; allowCredentials: string[] } | null
+    overrideOptions?: { challenge: string; challengeToken: string; rpId?: string; allowCredentials: string[] } | null
   ) => {
     let options = overrideOptions ?? passkeyLoginOptions;
     if (!options) {
@@ -220,6 +225,7 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
     try {
       const assertion = await signBrowserPasskeyAssertion({
         challenge: options.challenge,
+        rpId: options.rpId,
         allowCredentials: options.allowCredentials,
       });
       const res = await apiFetch<{ accessToken: string; user: UserProfile; settings: UserSettings }>('/api/auth/login/passkey', {

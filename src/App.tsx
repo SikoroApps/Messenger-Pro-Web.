@@ -374,12 +374,13 @@ export default function App() {
               onClick={async () => {
                 setUnlockError(null);
                 try {
-                  const opts = await apiFetch<{ challenge: string; challengeToken: string; allowCredentials: string[] }>(
+                  const opts = await apiFetch<{ challenge: string; challengeToken: string; rpId?: string; allowCredentials: string[] }>(
                     '/api/auth/webauthn/auth-options',
                     { method: 'POST' }
                   );
                   const assertion = await signBrowserPasskeyAssertion({
                     challenge: opts.challenge,
+                    rpId: opts.rpId,
                     allowCredentials: opts.allowCredentials,
                   });
                   await apiFetch('/api/auth/webauthn/auth-verify', {
