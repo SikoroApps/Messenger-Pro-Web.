@@ -278,8 +278,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ currentUser }) =
               <div className="p-5 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-2">
                 <div className="text-xs text-slate-500">External Provider Status (Honest Telemetry)</div>
                 <div className="space-y-1 text-xs font-mono">
-                  <div>INTERNET_ONLY_AUTH: {health.integrations.internetOnlyAuth ? 'Active (Scrypt + TOTP + Trusted Device)' : 'Inactive'}</div>
-                  <div>MANDATORY_SMS_GATEWAY: {health.integrations.esmsAfricaRequired ? 'Required' : 'Removed (Zero Paid SMS)'}</div>
+                  <div>SMS_REGISTRATION: {health.integrations.smsRegistrationConfigured ? 'Configured (Real Provider)' : 'Fail-Closed (Provider Not Configured)'}</div>
+                  <div>MESSAGING_TRANSPORT: {health.integrations.internetOnlyMessaging ? 'Internet-Only (No Telecom Dependency)' : 'Unknown'}</div>
                   <div>GEMINI_API_KEY: {health.integrations.geminiAi ? 'Configured' : 'Not Configured'}</div>
                   <div>WEBRTC_ICE_MODE: {health.integrations.webrtcTurnRelay ? 'STUN + TURN Relay Enabled' : 'STUN Direct (TURN Optional)'}</div>
                   <div>SUPABASE_CLOUD: {health.integrations.supabaseCloud ? 'Configured' : 'SQL Migrations Ready'}</div>

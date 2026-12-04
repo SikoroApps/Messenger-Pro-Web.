@@ -862,7 +862,7 @@ async function findSupabaseAuthUserByPhone(
  * the value below is a server-generated high-entropy secret that is never
  * shown to, chosen by, or used by the person. The application authenticates
  * with WebAuthn passkeys or trusted-device approval, not this value. The phone
- * is intentionally left unconfirmed because no SMS/telecom proof is performed.
+ * is confirmed only when the account was created through a verified SMS OTP.
  */
 export async function syncPasswordlessSupabaseAccount(
   params: {
@@ -871,6 +871,7 @@ export async function syncPasswordlessSupabaseAccount(
     username: string;
     displayName: string;
     bio?: string;
+    phoneVerified?: boolean;
   },
   env: Record<string, string | undefined> = process.env
 ): Promise<{ synced: boolean; supabaseUserId?: string; profileStatus?: string; error?: string }> {
@@ -891,13 +892,14 @@ export async function syncPasswordlessSupabaseAccount(
       body: JSON.stringify({
         phone: params.phoneE164,
         password: crypto.randomBytes(32).toString('base64url'),
-        phone_confirm: false,
+        phone_confirm: params.phoneVerified === true,
         user_metadata: {
           username: params.username,
           display_name: params.displayName,
           account_status: 'active',
-          auth_method: 'passkey_or_trusted_device',
-          phone_verification_status: 'unverified',
+          auth_method: params.phoneVerified ? 'sms_otp_then_passkey' : 'passkey_or_trusted_device',
+          phone_verification_status: params.phoneVerified ? 'verified' : 'unverified',
+          phone_verification_method: params.phoneVerified ? 'sms' : 'none',
           local_user_id: params.localUserId,
         },
       }),

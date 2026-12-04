@@ -28,6 +28,16 @@ import {
 import { FEATURE_REGISTRY, PHASE_SUMMARIES } from './featureRegistry';
 import dgram from 'node:dgram';
 import http from 'node:http';
+import {
+  OTP_MAX_ATTEMPTS,
+  OTP_RESEND_COOLDOWN_MS,
+  OTP_TTL_MS,
+  evaluateOtpAttempt,
+  generateOtpCode,
+  hashOtpCode,
+  resolveSmsProviderConfig,
+  verifyOtpCode,
+} from '../../server/smsOtp';
 import { hashContactPhoneServer, hashPassword, verifyPassword, generateTotpSecret, generateTotpCode, verifyTotpCode } from '../../server/authCrypto';
 import {
   buildIceConfiguration,
@@ -57,6 +67,28 @@ import {
   registerPendingSupabaseAccount,
   syncSupabaseProfileUpdate,
 } from '../../server/supabase';
+import {
+  APP_TABLES,
+  DIRTY_TABLE,
+  buildDeleteUrl,
+  buildUpsertUrl,
+  chunkArray,
+  diffRowKeys,
+  isPlaceholderServiceKey,
+  parseRowKey,
+  remoteTableName,
+  resolvePersistenceConfig,
+  rowKeyFor,
+  TABLE_PREFIX,
+} from '../../server/supabasePersistence';
+import {
+  ATTACHMENT_BUCKET,
+  isRemoteStoragePath,
+  objectPathFromStoragePath,
+  resolveObjectStoreConfig,
+  storagePathForAttachment,
+  STORAGE_PATH_PREFIX,
+} from '../../server/objectStore';
 
 test('Phone validation accepts valid US and UK numbers and rejects invalid formats', () => {
   const us = validatePhoneNumber('+1', '(415) 555-0101');
@@ -1009,29 +1041,35 @@ import {
 
 const repoFile = (path: string) => readFileSync(resolve(process.cwd(), path), 'utf8');
 
-test('Phone registration/sign-in source uses passkeys and trusted devices, never SMS OTP', () => {
+test('SMS-first registration and passkey/trusted-device sign-in coexist with retired password routes', () => {
   const server = repoFile('server.ts');
   const authFlow = repoFile('src/components/AuthFlow.tsx');
   const otpEdge = repoFile('supabase/functions/otp-dispatch/index.ts');
 
-  // New endpoints exist and the legacy credential endpoints are retired.
-  assert.match(server, /\/api\/auth\/registration\/options/);
-  assert.match(server, /\/api\/auth\/registration\/verify/);
+  // Real SMS registration endpoints exist; passkey sign-in is unchanged.
+  assert.match(server, /app\.post\('\/api\/auth\/otp\/request', async/);
+  assert.match(server, /app\.post\('\/api\/auth\/otp\/verify', async/);
+  assert.match(server, /app\.post\('\/api\/auth\/registration\/options'/);
+  assert.match(server, /app\.post\('\/api\/auth\/registration\/verify'/);
   assert.match(server, /\/api\/auth\/login\/passkey/);
   assert.match(server, /\/api\/auth\/device-approvals\/:id\/consume/);
   assert.match(server, /app\.post\('\/api\/auth\/login', async \(_req, res\) => \{\s*res\.status\(410\)/);
   assert.match(server, /app\.post\('\/api\/auth\/register', async \(_req, res\) => \{\s*res\.status\(410\)/);
 
-  // No SMS or Supabase phone OTP path remains anywhere in the edge function.
+  // The retired Supabase edge bridge must not create a second SMS path.
   assert.doesNotMatch(otpEdge, /signInWithOtp/);
   assert.doesNotMatch(otpEdge, /SUPABASE_SERVICE_ROLE_KEY/);
   assert.match(otpEdge, /status: 410/);
 
-  // The rebuilt client never submits a password, username-only login, or TOTP.
+  // The client uses SMS for new accounts, then passkeys/trusted devices for access.
   assert.doesNotMatch(authFlow, /type="password"/i);
   assert.doesNotMatch(authFlow, /\/api\/auth\/login'/);
-  assert.doesNotMatch(authFlow, /totp/i);
-  assert.match(authFlow, /\/api\/auth\/registration\/options/);
+  assert.doesNotMatch(authFlow, /\bTOTP\b/i);
+  assert.doesNotMatch(authFlow, /authenticator/i);
+  assert.match(authFlow, /\/api\/auth\/otp\/request/);
+  assert.match(authFlow, /\/api\/auth\/otp\/verify/);
+  assert.match(authFlow, /\/api\/auth\/webauthn\/register-verify/);
+  assert.match(authFlow, /enrollPasskey/);
   assert.match(authFlow, /\/api\/auth\/login\/passkey/);
   assert.match(authFlow, /\/api\/auth\/device-approvals\/request/);
 });
@@ -1047,6 +1085,118 @@ test('Registration enforces one account per phone and reports duplicate accounts
   assert.match(registration, /existingAccount: true/);
   assert.match(registration, /phoneVerificationNotice/);
   assert.match(registration, /isRateLimited/);
+});
+
+test('SMS provider config fails closed without real server-only credentials', () => {
+  assert.equal(resolveSmsProviderConfig({}).enabled, false);
+  assert.match(resolveSmsProviderConfig({}).reason, /not configured/);
+  assert.equal(
+    resolveSmsProviderConfig({ SMS_PROVIDER: 'generic', SMS_PROVIDER_URL: 'https://sms.example.test/send' }).enabled,
+    false
+  );
+  assert.equal(
+    resolveSmsProviderConfig({
+      SMS_PROVIDER: 'generic',
+      SMS_PROVIDER_URL: 'http://sms.example.test/send',
+      SMS_PROVIDER_API_KEY: 'real-key',
+    }).enabled,
+    false
+  );
+  const enabled = resolveSmsProviderConfig({
+    SMS_PROVIDER: 'generic',
+    SMS_PROVIDER_URL: 'https://sms.example.test/send/',
+    SMS_PROVIDER_API_KEY: 'real-key',
+    SMS_PROVIDER_SENDER: 'MessengerPro',
+  });
+  assert.equal(enabled.enabled, true);
+  assert.equal(enabled.url, 'https://sms.example.test/send');
+});
+
+test('SMS OTP codes are random, keyed-hashed, expiring, attempt-limited and single-use', () => {
+  const env = { SESSION_SECRET: 'otp-unit-secret' };
+  const code = generateOtpCode();
+  assert.match(code, /^\d{6}$/);
+  assert.notEqual(generateOtpCode(), generateOtpCode());
+  const codeHash = hashOtpCode(code, env);
+  assert.notEqual(codeHash, code);
+  assert.equal(verifyOtpCode(codeHash, code, env), true);
+  assert.equal(verifyOtpCode(codeHash, code, { SESSION_SECRET: 'different-secret' }), false);
+  assert.equal(verifyOtpCode(codeHash, '12345', env), false);
+
+  const now = Date.parse('2026-12-04T00:00:00.000Z');
+  const base = {
+    id: 'otp_1',
+    phoneE164: '+26876123456',
+    codeHash,
+    attempts: 0,
+    status: 'pending',
+    expiresAt: new Date(now + OTP_TTL_MS).toISOString(),
+    consumedAt: null as string | null,
+    purpose: 'registration',
+  };
+  assert.equal(evaluateOtpAttempt(base, '000000', now, OTP_MAX_ATTEMPTS, env).ok, false);
+  const firstWrong = evaluateOtpAttempt(base, '000000', now, OTP_MAX_ATTEMPTS, env);
+  assert.equal(firstWrong.ok, false);
+  assert.equal(firstWrong.attemptsUsed, 1);
+  assert.equal(evaluateOtpAttempt({ ...base, attempts: OTP_MAX_ATTEMPTS }, code, now, OTP_MAX_ATTEMPTS, env).ok, false);
+  const expired = evaluateOtpAttempt(base, code, now + OTP_TTL_MS + 1, OTP_MAX_ATTEMPTS, env);
+  assert.equal(expired.ok, false);
+  assert.equal(expired.reason, 'expired');
+  assert.equal(evaluateOtpAttempt({ ...base, purpose: 'login' }, code, now, OTP_MAX_ATTEMPTS, env).ok, false);
+  const valid = evaluateOtpAttempt(base, code, now, OTP_MAX_ATTEMPTS, env);
+  assert.equal(valid.ok, true);
+  assert.equal(evaluateOtpAttempt({ ...base, status: 'verified', consumedAt: new Date(now).toISOString() }, code, now, OTP_MAX_ATTEMPTS, env).ok, false);
+  assert.equal(OTP_RESEND_COOLDOWN_MS, 60_000);
+});
+
+test('OTP endpoints return JSON-only failures and never expose a code or provider secret', () => {
+  const server = repoFile('server.ts');
+  const request = server.slice(server.indexOf("app.post('/api/auth/otp/request'"), server.indexOf("app.post('/api/auth/otp/verify'"));
+  const verify = server.slice(server.indexOf("app.post('/api/auth/otp/verify'"), server.indexOf("app.post('/api/auth/registration/options'"));
+  const api = repoFile('src/lib/api.ts');
+
+  assert.match(request, /status\(503\)\.json/);
+  assert.match(request, /code: 'sms_provider_not_configured'/);
+  assert.match(request, /status\(502\)\.json/);
+  assert.match(request, /status\(429\)\.json/);
+  assert.match(request, /status\(409\)\.json/);
+  assert.match(request, /hashOtpCode\(code, process\.env\)/);
+  assert.doesNotMatch(request, /res\.status\(200\)\.json\(\{[^}]*\bcode:/);
+  assert.match(verify, /\\d\{6\}/);
+  assert.match(verify, /evaluateOtpAttempt/);
+  assert.match(verify, /status = 'verified'/);
+  assert.match(verify, /1, 1, 'verified', 'sms'/);
+  assert.match(verify, /phone_verified/);
+  assert.doesNotMatch(verify, /password_hash/);
+  assert.match(api, /returned an HTML page instead of JSON/);
+});
+
+test('Unknown API routes never fall back to the HTML SPA shell', () => {
+  const server = repoFile('server.ts');
+  const fallback = server.slice(server.indexOf("app.use('/api/*'", server.indexOf('async function startServer')));
+  assert.match(fallback, /res\.status\(404\)\.json/);
+  assert.match(fallback, /code: 'api_not_found'/);
+  assert.ok(fallback.indexOf("app.use('/api/*'") < fallback.indexOf('express.static'), 'JSON API fallback must precede static hosting');
+});
+
+test('+268 registration uses E.164 normalization and existing numbers cannot be re-registered', () => {
+  const sz = validatePhoneNumber('+268', '7612 3456');
+  assert.equal(sz.valid, true);
+  assert.equal(sz.e164, '+26876123456');
+
+  const server = repoFile('server.ts');
+  const request = server.slice(server.indexOf("app.post('/api/auth/otp/request'"), server.indexOf("app.post('/api/auth/otp/verify'"));
+  assert.match(request, /phoneFromAuthBody\(req\.body as Record<string, unknown>\)/);
+  assert.match(request, /SELECT 1 FROM users WHERE phone_e164 = \?/);
+  assert.match(request, /existingAccount: true/);
+  assert.match(request, /sendSmsOtp/);
+  assert.match(request, /maskPhoneDisplay/);
+
+  const migration = repoFile('supabase/migrations/202612040012_mp_sms_otp_registration.sql');
+  assert.match(migration, /ADD COLUMN IF NOT EXISTS purpose/);
+  assert.match(migration, /ADD COLUMN IF NOT EXISTS resend_available_at/);
+  assert.match(migration, /ADD COLUMN IF NOT EXISTS consumed_at/);
+  assert.doesNotMatch(migration, /\bDROP\s+TABLE\b|\bTRUNCATE\b|\bDELETE\s+FROM\b/i);
 });
 
 test('Trusted-device approvals reject self-approval, expire, bind purpose, and are single-use', () => {
@@ -1109,7 +1259,7 @@ test('Typed phone numbers are never claimed as telecom-verified', () => {
       phone_verification_method: 'none',
     });
   }
-  assert.match(PHONE_VERIFICATION_NOTICE, /No SMS, phone call, or telecom check/);
+  assert.match(PHONE_VERIFICATION_NOTICE, /SMS code/);
   assert.match(PHONE_VERIFICATION_NOTICE, /unverified/);
 });
 
@@ -1171,8 +1321,11 @@ test('Passwordless Supabase sync never writes the generated profiles.username_lo
   assert.ok(start > 0);
   const end = supabase.indexOf('export async function registerPendingSupabaseAccount', start);
   const fn = supabase.slice(start, end);
-  assert.match(fn, /phone_confirm: false/);
-  assert.match(fn, /phone_verification_status: 'unverified'/);
+  assert.match(fn, /phone_confirm: params\.phoneVerified === true/);
+  assert.match(fn, /phone_verification_status: params\.phoneVerified \? 'verified' : 'unverified'/);
+  // Passkey-only accounts stay explicitly unverified; SMS registration opts in.
+  const pending = supabase.slice(supabase.indexOf('export async function registerPendingSupabaseAccount'));
+  assert.match(pending, /phone_confirm: false/);
   assert.match(fn, /profiles\?on_conflict=id/);
   assert.doesNotMatch(fn, /username_lower\s*:/);
   assert.match(fn, /username_lower is GENERATED ALWAYS/);
@@ -1261,7 +1414,7 @@ test('Passkey registration verifies attestation server-side and never trusts a c
   assert.doesNotMatch(enroll, /DELETE FROM users|UPDATE users|DELETE FROM webauthn_credentials/);
 });
 
-test('SQLite storage is DATA_DIR-configurable and health reports persistence evidence', () => {
+test('Supabase persistence is required for durable storage and health reports honestly', () => {
   const db = repoFile('server/db.ts');
   assert.match(db, /process\.env\.DATA_DIR/);
   assert.match(db, /export const DATA_DIR/);
@@ -1276,6 +1429,187 @@ test('SQLite storage is DATA_DIR-configurable and health reports persistence evi
   assert.match(health, /writable/);
   assert.match(health, /webauthn:/);
   assert.match(health, /rpId: webauthnConfig\.rpId/);
+  assert.match(health, /persistence: persistenceStatus/);
+  assert.match(health, /durable/);
+  assert.match(health, /supabase_postgres_durable/);
+
+  // Hydrate before listening, flush mutations before acknowledging them, and
+  // never seed demo accounts into a production Supabase-backed deployment.
+  assert.match(server, /await persistence\.initialize\(\)/);
+  assert.match(server, /persistence\.flushNow\(\)/);
+  assert.match(server, /SEED_DEMO_DATA/);
+  assert.match(server, /process\.on\('SIGTERM'/);
+});
+
+test('Persistence config fails closed on missing/placeholder/unsafe Supabase settings', () => {
+  assert.equal(
+    resolvePersistenceConfig({ SUPABASE_URL: 'https://demo.supabase.co' }).enabled,
+    false
+  );
+  assert.equal(
+    resolvePersistenceConfig({
+      SUPABASE_URL: 'https://demo.supabase.co',
+      SUPABASE_SERVICE_ROLE_KEY: 'MY_SERVICE_ROLE_KEY',
+    }).enabled,
+    false
+  );
+  assert.equal(
+    resolvePersistenceConfig({
+      SUPABASE_URL: 'http://demo.supabase.co',
+      SUPABASE_SERVICE_ROLE_KEY: 'service-test-key',
+    }).enabled,
+    false
+  );
+  const enabled = resolvePersistenceConfig({
+    SUPABASE_URL: 'https://demo.supabase.co/',
+    SUPABASE_SERVICE_ROLE_KEY: 'service-test-key',
+  });
+  assert.equal(enabled.enabled, true);
+  assert.equal(enabled.url, 'https://demo.supabase.co');
+  assert.equal(enabled.projectHost, 'demo.supabase.co');
+  assert.equal(isPlaceholderServiceKey(''), true);
+  assert.equal(isPlaceholderServiceKey('MY_ANON_KEY'), true);
+  assert.equal(isPlaceholderServiceKey('real-looking-key'), false);
+
+  const local = resolvePersistenceConfig({
+    SUPABASE_URL: 'http://127.0.0.1:54321',
+    SUPABASE_SERVICE_ROLE_KEY: 'service-test-key',
+  });
+  assert.equal(local.enabled, true, 'localhost http is allowed for tests');
+});
+
+test('Every SQLite application table has a namespaced Supabase mirror definition', () => {
+  const schema = repoFile('server/db.ts');
+  const created = Array.from(schema.matchAll(/CREATE TABLE IF NOT EXISTS\s+([a-z_]+)/g)).map(
+    (match) => match[1]
+  );
+  assert.ok(created.length >= 35, `expected at least 35 SQLite tables, found ${created.length}`);
+  assert.deepEqual(
+    new Set(APP_TABLES.map((table) => table.name)),
+    new Set(created),
+    'APP_TABLES must exactly cover server/db.ts'
+  );
+  assert.equal(DIRTY_TABLE, '_sync_dirty_rows');
+  assert.equal(TABLE_PREFIX, 'mp_');
+  for (const table of APP_TABLES) {
+    assert.equal(remoteTableName(table.name), `mp_${table.name}`);
+    assert.ok(table.pk.length >= 1);
+  }
+});
+
+test('Durable SQL migration creates every mirror table and RLS denies browser roles', () => {
+  const migration = repoFile('supabase/migrations/202612040010_mp_durable_persistence.sql');
+  const rls = repoFile('supabase/migrations/202612040011_mp_durable_rls.sql');
+  for (const table of APP_TABLES) {
+    assert.match(
+      migration,
+      new RegExp(`CREATE TABLE IF NOT EXISTS public\\.mp_${table.name}\\b`),
+      `migration is missing mp_${table.name}`
+    );
+    assert.ok(rls.includes(`'mp_${table.name}'`), `RLS migration is missing mp_${table.name}`);
+  }
+  assert.match(migration, /CREATE EXTENSION IF NOT EXISTS "pgcrypto"/);
+  assert.match(migration, /IF NOT EXISTS storage\.buckets|INSERT INTO storage\.buckets/);
+  assert.doesNotMatch(migration, /\bDROP\s+TABLE\b|\bTRUNCATE\b|\bDELETE\s+FROM\b/i);
+  assert.match(rls, /ENABLE ROW LEVEL SECURITY/);
+  assert.match(rls, /REVOKE ALL ON TABLE public\.%I FROM anon, authenticated/);
+  assert.match(rls, /GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public\.%I TO service_role/);
+  assert.doesNotMatch(rls, /CREATE\s+POLICY|USING\s*\(\s*true\s*\)/i);
+});
+
+test('Postgres mirror columns exactly match the SQLite application schema', () => {
+  const parseCreateTables = (source: string, prefix: string): Map<string, Set<string>> => {
+    const tables = new Map<string, Set<string>>();
+    const block = new RegExp(
+      `CREATE TABLE IF NOT EXISTS\\s+${prefix}([a-z_]+)\\s*\\(([\\s\\S]*?)\\n\\s*\\);`,
+      'g'
+    );
+    let match: RegExpExecArray | null;
+    while ((match = block.exec(source))) {
+      const columns = new Set<string>();
+      for (const rawLine of match[2].split('\n')) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        const first = line.split(/\s+/)[0];
+        if (/^(PRIMARY|UNIQUE|FOREIGN|CHECK|CONSTRAINT)$/i.test(first)) continue;
+        if (/^[a-z_][a-z0-9_]*$/i.test(first)) columns.add(first.toLowerCase());
+      }
+      tables.set(match[1], columns);
+    }
+    return tables;
+  };
+
+  const sqlite = parseCreateTables(repoFile('server/db.ts'), '');
+  for (const match of repoFile('server/db.ts').matchAll(
+    /ALTER TABLE\s+([a-z_]+)\s+ADD COLUMN\s+([a-z_]+)/gi
+  )) {
+    sqlite.get(match[1])?.add(match[2].toLowerCase());
+  }
+
+  const postgres = parseCreateTables(
+    repoFile('supabase/migrations/202612040010_mp_durable_persistence.sql'),
+    'public\\.mp_'
+  );
+  for (const match of repoFile('supabase/migrations/202612040010_mp_durable_persistence.sql').matchAll(
+    /ALTER TABLE public\.mp_([a-z_]+) ADD COLUMN IF NOT EXISTS ([a-z_]+)/g
+  )) {
+    postgres.get(match[1])?.add(match[2].toLowerCase());
+  }
+
+  assert.equal(sqlite.size, 35);
+  for (const [table, columns] of sqlite) {
+    const mirrored = postgres.get(table);
+    assert.ok(mirrored, `Postgres migration is missing table ${table}`);
+    const missing = [...columns].filter((column) => !mirrored.has(column));
+    const extra = [...mirrored].filter((column) => !columns.has(column));
+    assert.deepEqual(missing, [], `${table} is missing Postgres columns`);
+    assert.deepEqual(extra, [], `${table} has unexpected Postgres columns`);
+  }
+});
+
+test('Row-key, URL and batching helpers are deterministic and parameterized', () => {
+  const contacts = APP_TABLES.find((table) => table.name === 'contacts')!;
+  const key = rowKeyFor(contacts, { owner_id: 'usr_a', contact_user_id: 'usr_b' });
+  assert.deepEqual(parseRowKey(key), { owner_id: 'usr_a', contact_user_id: 'usr_b' });
+  assert.equal(key, rowKeyFor(contacts, { contact_user_id: 'usr_b', owner_id: 'usr_a' }));
+
+  const upsert = buildUpsertUrl('https://demo.supabase.co', contacts);
+  assert.match(upsert, /\/rest\/v1\/mp_contacts\?/);
+  assert.match(upsert, /on_conflict=owner_id%2Ccontact_user_id/);
+
+  const del = buildDeleteUrl('https://demo.supabase.co', contacts, {
+    owner_id: 'usr a',
+    contact_user_id: 'usr/b',
+  });
+  assert.match(del, /owner_id=eq\.usr\+a/);
+  assert.match(del, /contact_user_id=eq\.usr%2Fb/);
+
+  assert.deepEqual(chunkArray([1, 2, 3, 4, 5], 2), [[1, 2], [3, 4], [5]]);
+  assert.deepEqual(diffRowKeys(['a', 'b'], ['b', 'c']), { onlyLeft: ['a'], onlyRight: ['c'] });
+});
+
+test('Attachment object storage uses a private Supabase bucket and survives restarts', () => {
+  const disabled = resolveObjectStoreConfig({});
+  assert.equal(disabled.enabled, false);
+  const enabled = resolveObjectStoreConfig({
+    SUPABASE_URL: 'https://demo.supabase.co',
+    SUPABASE_SERVICE_ROLE_KEY: 'service-test-key',
+  });
+  assert.equal(enabled.enabled, true);
+  assert.equal(enabled.bucket, ATTACHMENT_BUCKET);
+  assert.equal(ATTACHMENT_BUCKET, 'mp-attachments');
+
+  const path = storagePathForAttachment('att_1', 'photo.png');
+  assert.equal(path, 'att_1_photo.png');
+  const stored = `${STORAGE_PATH_PREFIX}${path}`;
+  assert.equal(isRemoteStoragePath(stored), true);
+  assert.equal(isRemoteStoragePath('att_1_photo.png'), false);
+  assert.equal(objectPathFromStoragePath(stored), path);
+
+  const server = repoFile('server.ts');
+  assert.match(server, /putAttachmentObject\(/);
+  assert.match(server, /getAttachmentObject\(/);
+  assert.match(server, /Durable attachment storage is unavailable/);
 });
 
 test('Phone discovery defaults away from everyone and name searches never leak phone numbers', () => {
@@ -1300,18 +1634,23 @@ test('Phone discovery defaults away from everyone and name searches never leak p
   assert.doesNotMatch(match, /canViewerDiscoverTargetByPhone/);
 });
 
-test('Production deployment docs and CI explicitly require persistent storage and WebAuthn config', () => {
+test('Production deployment is Render Free + Supabase, without a persistent Render disk', () => {
   const readme = repoFile('README.md');
   const env = repoFile('.env.example');
   const ci = repoFile('.github/workflows/ci.yml');
   const render = repoFile('render.yaml');
+  const migrationScript = repoFile('scripts/migrate-sqlite-to-supabase.mjs');
 
-  assert.match(readme, /persistent disk/i);
-  assert.match(readme, /DATA_DIR=\/var\/data/);
-  assert.match(readme, /not claimed to be deployed/i);
-  assert.match(env, /DATA_DIR=/);
+  assert.match(readme, /Supabase PostgreSQL is the system of record/i);
+  assert.match(readme, /Render Free does not provide a persistent disk/i);
+  assert.match(readme, /202612040010_mp_durable_persistence\.sql/);
+  assert.match(readme, /202612040011_mp_durable_rls\.sql/);
+  assert.match(readme, /persistence\.durable/);
+  assert.match(env, /SUPABASE_URL=/);
+  assert.match(env, /SUPABASE_SERVICE_ROLE_KEY=/);
   assert.match(env, /APP_URL=/);
   assert.match(env, /WEBAUTHN_RP_ID=/);
+  assert.doesNotMatch(env, /mount a persistent disk/i);
 
   assert.match(ci, /runs-on: ubuntu-latest/);
   assert.match(ci, /npm ci/);
@@ -1319,6 +1658,7 @@ test('Production deployment docs and CI explicitly require persistent storage an
   assert.match(ci, /npx tsc --noEmit/);
   assert.match(ci, /npm run build/);
   assert.match(ci, /scripts\/auth-smoke\.mjs/);
+  assert.match(ci, /scripts\/persistence-smoke\.mjs/);
 
   const smoke = repoFile('scripts/auth-smoke.mjs');
   assert.match(smoke, /api\/diagnostics\/health/);
@@ -1328,7 +1668,18 @@ test('Production deployment docs and CI explicitly require persistent storage an
   assert.match(smoke, /app-lock/);
   assert.match(smoke, /survived restart/);
 
-  assert.match(render, /mountPath: \/var\/data/);
-  assert.match(render, /key: DATA_DIR/);
+  assert.match(render, /plan: free/);
+  assert.doesNotMatch(render, /^    disk:/m);
+  assert.doesNotMatch(render, /mountPath:/);
+  assert.doesNotMatch(render, /key: DATA_DIR/);
   assert.match(render, /key: APP_URL/);
+  assert.match(render, /key: SUPABASE_URL/);
+  assert.match(render, /key: SUPABASE_SERVICE_ROLE_KEY/);
+
+  // Migration script must remain additive/safe by default.
+  assert.match(migrationScript, /dry-run/i);
+  assert.match(migrationScript, /resolution=ignore-duplicates/);
+  assert.match(migrationScript, /--i-understand-overwrites/);
+  assert.match(migrationScript, /--confirm-rollback/);
+  assert.doesNotMatch(migrationScript, /\bTRUNCATE\b/i);
 });

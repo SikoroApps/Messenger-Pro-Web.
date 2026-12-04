@@ -38,7 +38,7 @@ export const APPROVAL_TTL_MS = 5 * 60_000;
 export const PASSKEY_CHALLENGE_TTL_MS = 5 * 60_000;
 
 export const PHONE_VERIFICATION_NOTICE =
-  'This phone number is an account identifier only. No SMS, phone call, or telecom check was performed, so the number is marked unverified. Access is protected by a device passkey and/or approval from an already signed-in trusted device.';
+  'Creating a passkey alone does not prove phone ownership. New accounts created with a real SMS code are marked SMS-verified; passkey-only accounts remain unverified. Sign-in is protected by the passkey and/or approval from an already signed-in trusted device.';
 
 export function phoneVerificationStatus(phoneVerified: unknown): {
   phone_verified: false;

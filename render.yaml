@@ -2,16 +2,17 @@ services:
   - type: web
     name: messenger-pro-web
     runtime: node
-    plan: starter
-    buildCommand: npm ci && npm run build
+    # Render Free has no persistent disk. Durability comes from Supabase
+    # PostgreSQL (rows) and Supabase Storage (attachment bytes); SQLite is only
+    # an ephemeral cache inside the container.
+    plan: free
+    buildCommand: npm ci --include=dev && npm run build
     startCommand: npm start
     healthCheckPath: /api/diagnostics/health
     autoDeploy: true
     envVars:
       - key: NODE_ENV
         value: production
-      - key: DATA_DIR
-        value: /var/data
       - key: SESSION_SECRET
         generateValue: true
       # Set this to the exact public HTTPS URL after the service is created,
@@ -19,7 +20,21 @@ services:
       # validation fails closed without it.
       - key: APP_URL
         sync: false
-    disk:
-      name: messenger-data
-      mountPath: /var/data
-      sizeGB: 1
+      # Reuse the existing Supabase project. The service-role key is server-only
+      # and must never be exposed to the browser or committed to git.
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      # Real SMS provider for new-account codes. All values are server-only;
+      # the endpoint fails closed with JSON 503 until they are configured.
+      - key: SMS_PROVIDER
+        value: generic
+      - key: SMS_PROVIDER_URL
+        sync: false
+      - key: SMS_PROVIDER_API_KEY
+        sync: false
+      - key: SMS_PROVIDER_SENDER
+        sync: false

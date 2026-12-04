@@ -1,19 +1,18 @@
 // Supabase Edge Function: retired SMS OTP bridge.
 //
-// Messenger Pro no longer sends SMS OTPs or uses Supabase's phone OTP flow.
-// Phone numbers are account identifiers only and remain unverified unless a
-// real carrier integration is explicitly added. Sign-in uses WebAuthn passkeys
-// or approval from an already signed-in trusted device.
+// This legacy Supabase phone-OTP bridge is retired. The application now sends
+// real registration codes from the server through /api/auth/otp/request using
+// a configured SMS provider; Supabase Auth phone OTP is deliberately not used.
 //
 // This function is intentionally left as a hard 410 so old clients cannot
-// accidentally trigger paid SMS delivery after deployment.
+// accidentally trigger a second, unmanaged SMS path after deployment.
 import { serve } from "https://deno.land/std@0.208.0/http/server.ts";
 
 serve((_req: Request) => {
   return new Response(
     JSON.stringify({
       error:
-        "SMS OTP dispatch is retired. Messenger Pro uses passkeys and trusted-device approval; no SMS is sent and phone numbers remain unverified identifiers.",
+        "This Supabase OTP bridge is retired. Messenger Pro sends registration codes from the server at /api/auth/otp/request and signs in with passkeys or trusted devices.",
       code: "sms_otp_retired",
     }),
     {

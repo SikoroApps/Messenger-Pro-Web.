@@ -37,9 +37,22 @@ export async function apiFetch<T>(path: string, options: RequestInit = {}): Prom
     }
   }
 
-  const data = await res.json().catch(() => ({}));
+  const contentType = res.headers.get('content-type') || '';
+  const raw = await res.text();
+  let data: unknown;
+  try {
+    data = raw ? JSON.parse(raw) : {};
+  } catch {
+    const looksLikeHtml = /^\s*(<!doctype html|<html)/i.test(raw) || contentType.includes('text/html');
+    if (looksLikeHtml) {
+      throw new Error(
+        `API request ${path} returned an HTML page instead of JSON (HTTP ${res.status}). Ensure the Messenger Pro backend server is running on the host and reload the page.`
+      );
+    }
+    throw new Error(`API request ${path} returned invalid JSON (HTTP ${res.status}, ${contentType || 'unknown content type'}).`);
+  }
   if (!res.ok) {
-    throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
+    throw new Error((data as { error?: string })?.error || `Request failed (${res.status})`);
   }
   return data as T;
 }

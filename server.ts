@@ -7,6 +7,16 @@ import path from 'node:path';
 import { WebSocketServer, WebSocket } from 'ws';
 import { createServer as createViteServer } from 'vite';
 import { db, initSchema, seedIfEmpty, newId, UPLOAD_DIR, DATA_DIR } from './server/db';
+import { createSupabasePersistence } from './server/supabasePersistence';
+import {
+  getAttachmentObject,
+  isRemoteStoragePath,
+  objectPathFromStoragePath,
+  putAttachmentObject,
+  resolveObjectStoreConfig,
+  storagePathForAttachment,
+  STORAGE_PATH_PREFIX,
+} from './server/objectStore';
 import { buildIceConfiguration, getSanitizedIceStatus, probeTurnRelay } from './server/ice';
 import { scanAttachmentBuffer } from './server/scanner';
 import {
@@ -43,6 +53,21 @@ import {
   type AppLockMode,
 } from './server/appLock';
 import {
+  OTP_MAX_ATTEMPTS,
+  OTP_MAX_REQUESTS_PER_IP,
+  OTP_MAX_REQUESTS_PER_PHONE,
+  OTP_REQUEST_WINDOW_MS,
+  OTP_RESEND_COOLDOWN_MS,
+  OTP_TTL_MS,
+  evaluateOtpAttempt,
+  generateOtpCode,
+  hashOtpCode,
+  resolveSmsProviderConfig,
+  sendSmsOtp,
+  type OtpChallengeState,
+  type SmsDispatchResult,
+} from './server/smsOtp';
+import {
   AuthedRequest,
   generateTotpSecret,
   hashContactPhoneServer,
@@ -66,16 +91,59 @@ import {
   isAiConfigured,
   runAiTextTask,
 } from './server/ai';
-import { COUNTRY_CODES, parseLoginIdentifier, validatePhoneNumber, validateUsername } from './src/lib/phone';
+import { COUNTRY_CODES, maskPhoneDisplay, parseLoginIdentifier, validatePhoneNumber, validateUsername } from './src/lib/phone';
 import { extractHashtags } from './src/lib/crypto';
 import { FEATURE_REGISTRY, PHASE_SUMMARIES } from './src/lib/featureRegistry';
 
 initSchema();
-seedIfEmpty();
+
+// Durable persistence: SQLite remains the synchronous in-process cache, while
+// Supabase PostgreSQL is the system of record. Initialisation and the demo seed
+// run in startServer() so the cache is hydrated before the first request.
+const persistence = createSupabasePersistence(db, process.env);
+const objectStore = resolveObjectStoreConfig(process.env);
 
 const app = express();
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '20mb' }));
+// Malformed JSON must never fall through to Express' HTML error page: clients
+// call these endpoints with fetch().json() and need a machine-readable error.
+app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (err instanceof SyntaxError && 'body' in err) {
+    res.status(400).json({ error: 'Invalid JSON request body.' });
+    return;
+  }
+  next(err);
+});
+
+// A mutating request is only acknowledged after its changed rows are confirmed
+// by Supabase. Reads always work from the local cache. Before the Supabase
+// schema has been applied the server runs in explicit local-only mode and
+// health reports durable=false instead of pretending the data is safe.
+app.use((req, res, next) => {
+  if (!persistence.config.enabled) return next();
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) return next();
+  const originalJson = res.json.bind(res);
+  let handled = false;
+  res.json = ((body: unknown) => {
+    if (handled) return res;
+    handled = true;
+    const finish = (ok: boolean) => {
+      if (!ok && res.statusCode < 400) {
+        res.status(503);
+        originalJson({
+          error: 'persistence_unavailable',
+          message: 'The durable Supabase store could not confirm this change.',
+        });
+        return;
+      }
+      originalJson(body);
+    };
+    persistence.flushNow().then(finish, () => finish(false));
+    return res;
+  }) as typeof res.json;
+  next();
+});
 
 // WebAuthn relying-party configuration is resolved once at startup. Production
 // must set APP_URL (e.g. https://messenger.example.com) so that RP ID and origin
@@ -319,10 +387,14 @@ function getSettingsForUser(userId: string) {
   };
 }
 
-// ---------- AUTH ROUTES (Internet-Only · No Traditional SMS) ----------
+// ---------- AUTH ROUTES (SMS-verified registration, passkey/trusted-device access) ----------
 
 const registerIpBuckets = new Map<string, number[]>();
 const contactMatchBuckets = new Map<string, number[]>();
+const otpPhoneBuckets = new Map<string, number[]>();
+const otpRequestsInFlight = new Set<string>();
+
+const SMS_PROVIDER_CONFIG = resolveSmsProviderConfig(process.env);
 
 function isRateLimited(bucketMap: Map<string, number[]>, key: string, maxRequests: number, windowMs: number): boolean {
   const now = Date.now();
@@ -669,6 +741,328 @@ function accountMethodsFor(userRow: Record<string, unknown>) {
   };
 }
 
+// Demo accounts are optional. Supabase enforces mp_contacts foreign keys, so a
+// new account must never reference the seeded demo user unless it really exists
+// (SEED_DEMO_DATA=true or a legacy deployment that still has it).
+function addDemoContactIfAvailable(userId: string, now: string) {
+  if (userId === 'usr_elena_01') return;
+  const demo = db.prepare('SELECT 1 FROM users WHERE id = ?').get('usr_elena_01');
+  if (!demo) return;
+  db.prepare(`INSERT OR IGNORE INTO contacts (owner_id, contact_user_id, category, created_at) VALUES (?, 'usr_elena_01', 'Team', ?)`).run(
+    userId,
+    now
+  );
+}
+
+function otpChallengeState(row: Record<string, unknown>): OtpChallengeState {
+  return {
+    id: String(row.id),
+    phoneE164: String(row.phone_e164),
+    codeHash: String(row.code_hash),
+    attempts: Number(row.attempts || 0),
+    status: String(row.status || 'pending'),
+    expiresAt: String(row.expires_at),
+    consumedAt: row.consumed_at ? String(row.consumed_at) : null,
+    purpose: String(row.purpose || 'registration'),
+    resendAvailableAt: row.resend_available_at ? String(row.resend_available_at) : null,
+  };
+}
+
+// ---------- REAL SMS OTP REGISTRATION (SMS FIRST, PASSKEY ENROLLMENT AFTER) ----------
+
+app.post('/api/auth/otp/request', async (req, res) => {
+  const ip = req.ip || '127.0.0.1';
+  if (isRateLimited(registerIpBuckets, `otpreq:ip:${ip}`, OTP_MAX_REQUESTS_PER_IP, OTP_REQUEST_WINDOW_MS)) {
+    res.status(429).json({ error: 'Too many SMS code requests from this network. Try again in 15 minutes.', code: 'otp_rate_limited' });
+    return;
+  }
+
+  const phone = phoneFromAuthBody(req.body as Record<string, unknown>);
+  if (!phone.valid || !phone.e164) {
+    res.status(400).json({ error: phone.error || 'Enter a valid phone number.', code: 'invalid_phone' });
+    return;
+  }
+  const phoneE164 = phone.e164;
+  if (isRateLimited(otpPhoneBuckets, `otpreq:phone:${phoneE164}`, OTP_MAX_REQUESTS_PER_PHONE, OTP_REQUEST_WINDOW_MS)) {
+    res.status(429).json({ error: 'Too many SMS code requests for this number. Try again in 15 minutes.', code: 'otp_rate_limited' });
+    return;
+  }
+
+  const existing = db.prepare('SELECT 1 FROM users WHERE phone_e164 = ?').get(phoneE164);
+  if (existing) {
+    res.status(409).json({
+      error: 'An account already exists for this phone number. Sign in with your passkey or a trusted device instead.',
+      code: 'account_exists',
+      existingAccount: true,
+      methods: accountMethodsFor(
+        db.prepare('SELECT * FROM users WHERE phone_e164 = ?').get(phoneE164) as Record<string, unknown>
+      ),
+    });
+    return;
+  }
+
+  if (!SMS_PROVIDER_CONFIG.enabled) {
+    res.status(503).json({
+      error: `SMS registration is unavailable: ${SMS_PROVIDER_CONFIG.reason}. No code was generated or sent.`,
+      code: 'sms_provider_not_configured',
+    });
+    return;
+  }
+
+  const nowMs = Date.now();
+  const now = new Date(nowMs).toISOString();
+  const latest = db
+    .prepare(`SELECT * FROM otp_challenges WHERE phone_e164 = ? AND purpose = 'registration' ORDER BY created_at DESC LIMIT 1`)
+    .get(phoneE164) as Record<string, unknown> | undefined;
+  if (latest?.resend_available_at) {
+    const retryAfterMs = Date.parse(String(latest.resend_available_at)) - nowMs;
+    if (retryAfterMs > 0) {
+      res.status(429).json({
+        error: `Wait ${Math.ceil(retryAfterMs / 1000)} seconds before requesting another code.`,
+        code: 'otp_resend_cooldown',
+        retryAfterSeconds: Math.ceil(retryAfterMs / 1000),
+      });
+      return;
+    }
+  }
+
+  // Prevent two concurrent requests from sending two billable codes.
+  if (otpRequestsInFlight.has(phoneE164)) {
+    res.status(429).json({
+      error: 'An SMS code request for this number is already in progress. Wait a moment.',
+      code: 'otp_request_in_progress',
+    });
+    return;
+  }
+  otpRequestsInFlight.add(phoneE164);
+  const code = generateOtpCode();
+  let dispatch: SmsDispatchResult;
+  try {
+    dispatch = await sendSmsOtp(
+      { to: phoneE164, code, purpose: 'registration' },
+      process.env
+    );
+  } finally {
+    otpRequestsInFlight.delete(phoneE164);
+  }
+  if (!dispatch.ok) {
+    logAuthEvent(null, phoneE164, 'sms_otp_provider_failed', ip, 20, {
+      code: dispatch.code || 'sms_provider_failed',
+      delivered_via: dispatch.provider,
+    });
+    res.status(502).json({
+      error: dispatch.error || 'The SMS provider did not accept this request. No code was sent.',
+      code: dispatch.code || 'sms_provider_failed',
+      retryable: true,
+    });
+    return;
+  }
+
+  // Only a provider-accepted request supersedes earlier pending codes.
+  db.prepare(`UPDATE otp_challenges SET status = 'expired' WHERE phone_e164 = ? AND purpose = 'registration' AND status = 'pending'`).run(
+    phoneE164
+  );
+
+  const otpId = newId('otp');
+  const expiresAt = new Date(nowMs + OTP_TTL_MS).toISOString();
+  const resendAvailableAt = new Date(nowMs + OTP_RESEND_COOLDOWN_MS).toISOString();
+  const displayName = String((req.body as Record<string, unknown>).displayName ?? '').trim().slice(0, 64) || phoneE164;
+  db.prepare(`
+    INSERT INTO otp_challenges (
+      id, phone_e164, code_hash, attempts, delivered_via, status, gateway_message_id,
+      purpose, resend_available_at, consumed_at, request_ip, display_name, expires_at, created_at
+    ) VALUES (?, ?, ?, 0, ?, 'pending', ?, 'registration', ?, NULL, ?, ?, ?, ?)
+  `).run(
+    otpId,
+    phoneE164,
+    hashOtpCode(code, process.env),
+    dispatch.provider,
+    dispatch.providerMessageId || null,
+    resendAvailableAt,
+    ip,
+    displayName,
+    expiresAt,
+    now
+  );
+
+  logAuthEvent(null, phoneE164, 'sms_otp_requested', ip, 5, {
+    otpId,
+    delivered_via: dispatch.provider,
+    gateway_message_id: dispatch.providerMessageId || null,
+    expires_at: expiresAt,
+  });
+  res.status(200).json({
+    ok: true,
+    otpId,
+    phoneE164,
+    maskedPhone: maskPhoneDisplay(phoneE164),
+    expiresAt,
+    resendAvailableAt,
+    deliveredVia: dispatch.provider,
+    attemptsAllowed: OTP_MAX_ATTEMPTS,
+  });
+});
+
+app.post('/api/auth/otp/verify', async (req, res) => {
+  const ip = req.ip || '127.0.0.1';
+  if (isRateLimited(registerIpBuckets, `otpverify:ip:${ip}`, 20, OTP_REQUEST_WINDOW_MS)) {
+    res.status(429).json({ error: 'Too many code verification attempts from this network. Try again in 15 minutes.', code: 'otp_rate_limited' });
+    return;
+  }
+
+  const body = req.body as Record<string, unknown>;
+  const phone = phoneFromAuthBody(body);
+  const code = String(body.code ?? body.otp ?? '').replace(/[\s-]/g, '');
+  const otpId = String(body.otpId ?? body.challengeId ?? '');
+  if (!phone.valid || !phone.e164) {
+    res.status(400).json({ error: phone.error || 'Enter a valid phone number.', code: 'invalid_phone' });
+    return;
+  }
+  if (!otpId) {
+    res.status(400).json({ error: 'Missing SMS challenge ID.', code: 'otp_id_required' });
+    return;
+  }
+  if (!/^\d{6}$/.test(code)) {
+    res.status(400).json({ error: 'Enter the six-digit SMS code.', code: 'invalid_otp' });
+    return;
+  }
+
+  const row = db
+    .prepare(`SELECT * FROM otp_challenges WHERE id = ? AND phone_e164 = ? AND purpose = 'registration'`)
+    .get(otpId, phone.e164) as Record<string, unknown> | undefined;
+  if (!row) {
+    res.status(401).json({ error: 'This SMS code request was not found for that number.', code: 'otp_not_found' });
+    return;
+  }
+
+  const attempt = evaluateOtpAttempt(otpChallengeState(row), code, Date.now(), OTP_MAX_ATTEMPTS, process.env);
+  if (!attempt.ok) {
+    const nextStatus = attempt.nextStatus ? `'${attempt.nextStatus}'` : 'status';
+    db.prepare(`UPDATE otp_challenges SET attempts = ?, status = ${nextStatus} WHERE id = ?`).run(attempt.attemptsUsed, otpId);
+    const reasonMessages: Record<string, string> = {
+      expired: 'This SMS code has expired. Request a new one.',
+      consumed: 'This SMS code has already been used. Request a new one.',
+      status: 'This SMS code is no longer active. Request a new one.',
+      invalid: 'Incorrect SMS code.',
+      exhausted: 'Too many incorrect attempts. Request a new code.',
+    };
+    const status = attempt.reason === 'exhausted' ? 429 : 401;
+    logAuthEvent(null, phone.e164, 'sms_otp_verify_failed', ip, 30, { otpId, reason: attempt.reason });
+    res.status(status).json({
+      error: reasonMessages[attempt.reason] || 'SMS code verification failed.',
+      code: `otp_${attempt.reason}`,
+      attemptsRemaining: Math.max(0, OTP_MAX_ATTEMPTS - attempt.attemptsUsed),
+    });
+    return;
+  }
+
+  const consumedAt = new Date().toISOString();
+  const consumed = db
+    .prepare(`UPDATE otp_challenges SET attempts = ?, status = 'verified', consumed_at = ? WHERE id = ? AND status = 'pending'`)
+    .run(attempt.attemptsUsed, consumedAt, otpId);
+  if (consumed.changes !== 1) {
+    res.status(401).json({ error: 'This SMS code has already been used.', code: 'otp_consumed' });
+    return;
+  }
+
+  const existing = db.prepare('SELECT * FROM users WHERE phone_e164 = ?').get(phone.e164) as Record<string, unknown> | undefined;
+  if (existing) {
+    res.status(409).json({
+      error: 'An account already exists for this phone number. Sign in instead.',
+      code: 'account_exists',
+      existingAccount: true,
+      methods: accountMethodsFor(existing),
+    });
+    return;
+  }
+
+  const userId = newId('usr');
+  const username = generateInternalUsername();
+  const displayName = String(row.display_name || phone.e164).slice(0, 64);
+  const now = new Date().toISOString();
+  const countryCode = dialCodeForPhone(phone.e164);
+
+  let supabaseUserId: string | null = null;
+  let supabaseSynced = false;
+  if (isSupabaseConfigured(process.env)) {
+    const supaReg = await syncPasswordlessSupabaseAccount(
+      { localUserId: userId, phoneE164: phone.e164, username, displayName, bio: '', phoneVerified: true },
+      process.env
+    );
+    if (!supaReg.synced || !supaReg.supabaseUserId) {
+      if (supaReg.supabaseUserId) await deleteSupabaseAccount(supaReg.supabaseUserId).catch(() => undefined);
+      // The correct code did not create an account, so let the user retry it.
+      db.prepare(`UPDATE otp_challenges SET status = 'pending', consumed_at = NULL WHERE id = ? AND status = 'verified'`).run(otpId);
+      const isConflict = /already exists|duplicate|23505/i.test(supaReg.error || '');
+      res.status(isConflict ? 409 : 502).json({
+        error: isConflict
+          ? supaReg.error || 'An account with this phone number already exists.'
+          : supaReg.error || 'Failed to sync registration with production Supabase database.',
+        code: isConflict ? 'account_exists' : 'supabase_sync_failed',
+      });
+      return;
+    }
+    supabaseUserId = supaReg.supabaseUserId;
+    supabaseSynced = true;
+  }
+
+  try {
+    db.transaction(() => {
+      db.prepare(`
+        INSERT INTO users (
+          id, phone_e164, country_code, username, display_name, bio, status_text, presence_status,
+          role, account_status, failed_login_attempts, recovery_codes_hash_json,
+          verified, phone_verified, phone_verification_status, phone_verification_method,
+          suspended, totp_enabled, app_lock_enabled, app_lock_mode, public_key,
+          onboarding_completed, supabase_user_id, created_at, last_login_at
+        )
+        VALUES (?, ?, ?, ?, ?, '', 'Available', 'available', 'user', 'active', 0, '[]',
+                1, 1, 'verified', 'sms', 0, 0, 0, NULL, ?, 1, ?, ?, ?)
+      `).run(userId, phone.e164, countryCode, username, displayName, `pub_sms_${crypto.randomBytes(8).toString('hex')}`, supabaseUserId, now, now);
+      db.prepare('INSERT INTO user_settings (user_id, privacy_json, notifications_json) VALUES (?, ?, ?)').run(
+        userId,
+        JSON.stringify(defaultPrivacySettings()),
+        JSON.stringify({ sound: true, vibration: true, preview_text: true, quiet_hours: false })
+      );
+    })();
+  } catch (err) {
+    if (supabaseUserId) await deleteSupabaseAccount(supabaseUserId).catch(() => undefined);
+    db.prepare(`UPDATE otp_challenges SET status = 'pending', consumed_at = NULL WHERE id = ? AND status = 'verified'`).run(otpId);
+    res.status(500).json({ error: `Account creation failed: ${(err as Error).message.slice(0, 160)}`, code: 'account_creation_failed' });
+    return;
+  }
+
+  logAuthEvent(userId, phone.e164, 'account_registered_sms_otp', ip, 0, {
+    otpId,
+    method: 'sms_otp',
+    delivered_via: String(row.delivered_via),
+    supabaseSynced,
+    phone_verification_status: 'verified',
+  });
+
+  addDemoContactIfAvailable(userId, now);
+
+  const updatedUser = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as Record<string, unknown>;
+  const { accessToken, sessionId } = issueSessionAndTokens(
+    res,
+    updatedUser,
+    'Web Browser',
+    'Web',
+    ip
+  );
+  res.status(201).json({
+    accessToken,
+    sessionId,
+    supabaseSynced,
+    otpId,
+    user: formatUserRow(updatedUser),
+    settings: getSettingsForUser(userId),
+    phoneVerified: true,
+    passkeyEnrollmentRequired: true,
+    enrollmentUrl: '/api/auth/webauthn/register-options',
+  });
+});
+
 app.post('/api/auth/registration/options', (req, res) => {
   const ip = req.ip || '127.0.0.1';
   if (isRateLimited(registerIpBuckets, `regopts:${ip}`, 20, 10 * 60_000)) {
@@ -868,12 +1262,7 @@ app.post('/api/auth/registration/verify', async (req, res) => {
     phone_verification_status: 'unverified',
   });
 
-  if (userId !== 'usr_elena_01') {
-    db.prepare(`INSERT OR IGNORE INTO contacts (owner_id, contact_user_id, category, created_at) VALUES (?, 'usr_elena_01', 'Team', ?)`).run(
-      userId,
-      now
-    );
-  }
+  addDemoContactIfAvailable(userId, now);
 
   const updatedUser = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as Record<string, unknown>;
   const { accessToken, sessionId } = issueSessionAndTokens(
@@ -909,7 +1298,7 @@ app.post('/api/auth/login/options', (req, res) => {
     res.json({
       found: false,
       methods: { passkey: false, deviceApproval: false },
-      error: 'No account was found for that phone number. Create an account with a passkey first.',
+      error: 'No account was found for that phone number. Create a new account with an SMS code first.',
     });
     return;
   }
@@ -1062,7 +1451,7 @@ app.post('/api/auth/recovery/options', (req, res) => {
       accountFound: false,
       methods: { passkey: false, trustedDevice: false },
       limitation:
-        'No account is registered for that phone number. There is no SMS, carrier, or phone-call verification to recover an account that was never created.',
+        'No account is registered for that phone number. SMS registration creates a new account; it cannot recover an account that was never created.',
     });
     return;
   }
@@ -1071,22 +1460,22 @@ app.post('/api/auth/recovery/options', (req, res) => {
     accountFound: true,
     methods: { passkey: methods.passkey, trustedDevice: methods.deviceApproval },
     limitation:
-      'Recovery is limited to a passkey registered to this account or approval from an already signed-in trusted device. Because no SMS or telecom check is performed, support cannot prove ownership of an unverified phone number.',
+      'Recovery is limited to a passkey registered to this account or approval from an already signed-in trusted device. SMS is used only for new-account registration, so support cannot prove ownership of an existing account.',
   });
 });
 
 app.post('/api/auth/register', async (_req, res) => {
   res.status(410).json({
     error:
-      'Password + @username registration is disabled. Register with a phone number and a device passkey instead. No SMS or telecom check is performed.',
-    use: '/api/auth/registration/options',
+      'Password + @username registration is disabled. Create a new account with a real SMS code at /api/auth/otp/request, then enroll a passkey.',
+    use: '/api/auth/otp/request',
   });
 });
 
 app.post('/api/auth/activate', async (_req, res) => {
   res.status(410).json({
-    error: 'Password/TOTP activation is disabled. New accounts are activated by the passkey created during registration.',
-    use: '/api/auth/registration/options',
+    error: 'Password/TOTP activation is disabled. New accounts are verified by SMS registration and then protected by an enrolled passkey.',
+    use: '/api/auth/otp/request',
   });
 });
 
@@ -1150,7 +1539,7 @@ app.post('/api/auth/device-approvals/request', (req, res) => {
   if (activeSessions === 0) {
     res.status(409).json({
       error:
-        'No trusted device is currently signed in to approve this request. Use a passkey registered to this account. Because no SMS/telecom check is used, there is no way to invent phone ownership.',
+        'No trusted device is currently signed in to approve this request. Use a passkey registered to this account. SMS registration does not provide a recovery bypass, so there is no way to invent phone ownership.',
       noTrustedDevice: true,
       methods: { passkey: accountMethodsFor(userRow).passkey, deviceApproval: false },
     });
@@ -1667,7 +2056,7 @@ app.post('/api/auth/account/delete', requireAuth, (req: AuthedRequest, res) => {
 app.post('/api/auth/verification/retry', (_req, res) => {
   res.status(410).json({
     error:
-      'There is no SMS or TOTP activation step to retry. Sign in with a passkey or request approval from an already trusted device.',
+      'Account activation happens only through SMS registration and passkey enrollment. Sign in with a passkey or request approval from an already trusted device.',
     use: ['/api/auth/login/options', '/api/auth/device-approvals/request'],
   });
 });
@@ -2810,12 +3199,31 @@ app.post('/api/attachments/upload', requireAuth, async (req: AuthedRequest, res)
     res.status(400).json({ error: 'Invalid upload path' });
     return;
   }
-  fs.writeFileSync(resolved, buffer);
+
+  // Store the durable copy first. If Supabase Storage is configured and fails,
+  // do not acknowledge an upload whose bytes would vanish on the next restart.
+  let storagePath = diskFilename;
+  if (objectStore.enabled) {
+    const objectPath = storagePathForAttachment(attId, safeName);
+    try {
+      await putAttachmentObject(objectStore, objectPath, buffer, String(mimeType));
+      storagePath = `${STORAGE_PATH_PREFIX}${objectPath}`;
+    } catch (err) {
+      console.error('[attachments] durable storage upload failed', (err as Error).message);
+      res.status(502).json({ error: 'Durable attachment storage is unavailable.' });
+      return;
+    }
+  }
+  try {
+    fs.writeFileSync(resolved, buffer);
+  } catch {
+    // The durable copy is what matters on Render Free; the local cache is best effort.
+  }
 
   db.prepare(`
     INSERT INTO attachments (id, uploader_id, filename, mime_type, size_bytes, storage_path, sha256, view_once, scan_status, scan_engine, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'clean', ?, ?)
-  `).run(attId, req.auth!.userId, safeName, String(mimeType), buffer.length, diskFilename, sha256, viewOnce ? 1 : 0, scan.engine, new Date().toISOString());
+  `).run(attId, req.auth!.userId, safeName, String(mimeType), buffer.length, storagePath, sha256, viewOnce ? 1 : 0, scan.engine, new Date().toISOString());
 
   res.status(201).json({
     attachment: {
@@ -2831,7 +3239,7 @@ app.post('/api/attachments/upload', requireAuth, async (req: AuthedRequest, res)
   });
 });
 
-app.get('/api/attachments/:id', (req, res) => {
+app.get('/api/attachments/:id', async (req, res) => {
   const token = String(req.query.token ?? '');
   if (!verifyDownloadToken(req.params.id, token)) {
     res.status(403).json({ error: 'Invalid or expired signed attachment URL' });
@@ -2844,13 +3252,30 @@ app.get('/api/attachments/:id', (req, res) => {
     res.status(404).json({ error: 'Attachment not found' });
     return;
   }
-  const resolved = path.resolve(UPLOAD_DIR, att.storage_path);
+
+  res.setHeader('Content-Type', att.mime_type);
+  res.setHeader('Content-Disposition', `inline; filename="${att.filename}"`);
+
+  if (isRemoteStoragePath(att.storage_path)) {
+    try {
+      const data = await getAttachmentObject(objectStore, objectPathFromStoragePath(att.storage_path));
+      if (data) {
+        res.send(data);
+        return;
+      }
+    } catch (err) {
+      console.error('[attachments] durable storage download failed', (err as Error).message);
+    }
+  }
+
+  const localFilename = isRemoteStoragePath(att.storage_path)
+    ? `${req.params.id}_${path.basename(att.filename)}`
+    : att.storage_path;
+  const resolved = path.resolve(UPLOAD_DIR, localFilename);
   if (!resolved.startsWith(UPLOAD_DIR + path.sep) || !fs.existsSync(resolved)) {
     res.status(404).json({ error: 'File unavailable' });
     return;
   }
-  res.setHeader('Content-Type', att.mime_type);
-  res.setHeader('Content-Disposition', `inline; filename="${att.filename}"`);
   fs.createReadStream(resolved).pipe(res);
 });
 
@@ -3514,9 +3939,15 @@ app.get('/api/diagnostics/health', (_req, res) => {
   } catch {
     dataDirWritable = false;
   }
+  const persistenceStatus = persistence.getStatus();
   res.json({
-    status: 'healthy',
-    database: 'sqlite_wal_connected',
+    status: persistenceStatus.enabled && !persistenceStatus.durable ? 'degraded' : 'healthy',
+    database: persistenceStatus.durable
+      ? 'supabase_postgres_durable'
+      : persistenceStatus.enabled
+        ? 'supabase_postgres_degraded'
+        : 'sqlite_wal_ephemeral',
+    persistence: persistenceStatus,
     userCount: dbCheck.users,
     websocketConnections: Array.from(userSockets.values()).reduce((sum, s) => sum + s.size, 0),
     quarantinedHashCount: quarantineCount,
@@ -3531,12 +3962,14 @@ app.get('/api/diagnostics/health', (_req, res) => {
       explicitlyConfigured: webauthnConfig.originConfigured,
     },
     integrations: {
-      internetOnlyAuth: true,
-      mandatorySmsCost: false,
-      esmsAfricaRequired: false,
+      internetOnlyMessaging: true,
+      smsRegistrationConfigured: SMS_PROVIDER_CONFIG.enabled,
+      smsRegistrationReason: SMS_PROVIDER_CONFIG.reason || null,
+      registrationSmsProvider: SMS_PROVIDER_CONFIG.name,
       geminiAi: isAiConfigured(),
       webrtcTurnRelay: getSanitizedIceStatus(process.env).turnConfigured,
       supabaseCloud: isSupabaseConfigured(process.env),
+      supabaseDurableStorage: objectStore.enabled,
       clamavDaemon: Boolean(process.env.CLAMAV_HOST?.trim()),
       androidToolchain: false,
     },
@@ -3562,7 +3995,7 @@ app.get('/api/app/version', (_req, res) => {
         version: '1.0.0',
         date: '2026-11-30',
         notes: [
-          'Internet-only phone + @username + scrypt password authentication with TOTP & trusted-device approvals.',
+          'Internet-only messaging with SMS-verified registration, WebAuthn passkeys, and trusted-device approvals.',
           'WebAuthn biometric passkey unlock, SHA-256 quarantine malware scanner, and Web Push / Service Worker support.',
           'Optional TURN relay & STUN WebRTC calling, communities, productivity tools, Gemini AI, and 1,000-feature registry.',
         ],
@@ -3774,6 +4207,21 @@ app.delete('/api/admin/quarantine/:sha256', requireAuth, requireAdmin, (req: Aut
 // ---------- VITE / STATIC MOUNT ----------
 
 async function startServer() {
+  await persistence.initialize();
+  // Demo data is only useful for local development. A production deployment
+  // that has durable Supabase persistence must start empty (or restored), never
+  // with seeded accounts that could be mistaken for real users.
+  if (!persistence.config.enabled || process.env.SEED_DEMO_DATA === 'true') {
+    seedIfEmpty();
+  }
+
+  // Always answer unknown API paths with JSON, in development and production.
+  // The SPA must never serve index.html for /api/*; that is what produced the
+  // "HTML page instead of JSON" client failure.
+  app.use('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found', code: 'api_not_found' });
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true, allowedHosts: true },
@@ -3782,9 +4230,6 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use('/api/*', (_req, res) => {
-      res.status(404).json({ error: 'API endpoint not found' });
-    });
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
@@ -3796,5 +4241,23 @@ async function startServer() {
     console.log(`Messenger Pro server listening on http://0.0.0.0:${PORT}`);
   });
 }
+
+let shuttingDown = false;
+async function shutdown(signal: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  try {
+    console.log(`[shutdown] ${signal}: flushing durable persistence`);
+    await persistence.shutdown();
+  } catch (err) {
+    console.error('[shutdown] persistence flush failed', err);
+  } finally {
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5_000).unref?.();
+  }
+}
+
+process.on('SIGTERM', () => void shutdown('SIGTERM'));
+process.on('SIGINT', () => void shutdown('SIGINT'));
 
 startServer();

@@ -88,6 +88,12 @@ export function initSchema(): void {
       attempts INTEGER NOT NULL DEFAULT 0,
       delivered_via TEXT NOT NULL DEFAULT 'local_preview',
       status TEXT NOT NULL DEFAULT 'pending',
+      gateway_message_id TEXT,
+      purpose TEXT NOT NULL DEFAULT 'registration',
+      resend_available_at TEXT,
+      consumed_at TEXT,
+      request_ip TEXT NOT NULL DEFAULT '',
+      display_name TEXT NOT NULL DEFAULT '',
       expires_at TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
@@ -423,6 +429,7 @@ export function initSchema(): void {
 
     CREATE INDEX IF NOT EXISTS idx_messages_conv_created ON messages(conversation_id, created_at);
     CREATE INDEX IF NOT EXISTS idx_otp_phone ON otp_challenges(phone_e164, created_at);
+    CREATE INDEX IF NOT EXISTS idx_otp_phone_purpose_status ON otp_challenges(phone_e164, purpose, status, created_at);
     CREATE INDEX IF NOT EXISTS idx_auth_challenges_expiry ON auth_challenges(purpose, expires_at);
     CREATE INDEX IF NOT EXISTS idx_notif_user ON notifications(user_id, created_at);
     CREATE INDEX IF NOT EXISTS idx_device_approvals_user ON device_approvals(user_id, status, created_at);
@@ -431,8 +438,19 @@ export function initSchema(): void {
   `);
 
   const otpCols = db.prepare(`PRAGMA table_info(otp_challenges)`).all() as Array<{ name: string }>;
-  if (!otpCols.some((c) => c.name === 'gateway_message_id')) {
-    db.exec(`ALTER TABLE otp_challenges ADD COLUMN gateway_message_id TEXT;`);
+  const otpColumnSet = new Set(otpCols.map((c) => c.name));
+  const otpAdditions: Array<[string, string]> = [
+    ['gateway_message_id', 'TEXT'],
+    ['purpose', "TEXT NOT NULL DEFAULT 'registration'"],
+    ['resend_available_at', 'TEXT'],
+    ['consumed_at', 'TEXT'],
+    ['request_ip', "TEXT NOT NULL DEFAULT ''"],
+    ['display_name', "TEXT NOT NULL DEFAULT ''"],
+  ];
+  for (const [column, definition] of otpAdditions) {
+    if (!otpColumnSet.has(column)) {
+      db.exec(`ALTER TABLE otp_challenges ADD COLUMN ${column} ${definition};`);
+    }
   }
 
   const msgCols = db.prepare(`PRAGMA table_info(messages)`).all() as Array<{ name: string }>;

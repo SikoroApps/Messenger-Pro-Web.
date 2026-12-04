@@ -18,14 +18,23 @@ import {
 } from 'lucide-react';
 import { COUNTRY_CODES, validatePhoneNumber } from '../lib/phone';
 import { apiFetch, setAccessToken } from '../lib/api';
-import { createBrowserPasskey, isWebAuthnSupported, signBrowserPasskeyAssertion } from '../lib/webauthnClient';
+import { isWebAuthnSupported, createBrowserPasskey, signBrowserPasskeyAssertion } from '../lib/webauthnClient';
 import type { UserProfile, UserSettings } from '../lib/types';
 
 interface AuthFlowProps {
   onAuthenticated: (user: UserProfile, settings: UserSettings) => void;
 }
 
-type AuthStep = 'welcome' | 'register' | 'login' | 'recovery' | 'approval';
+type AuthStep = 'welcome' | 'register' | 'verifyOtp' | 'enrollPasskey' | 'login' | 'recovery' | 'approval';
+
+interface OtpChallenge {
+  otpId: string;
+  phoneE164: string;
+  maskedPhone: string;
+  expiresAt: string;
+  resendAvailableAt: string;
+  deliveredVia: string;
+}
 
 interface LoginMethods {
   passkey: boolean;
@@ -59,6 +68,15 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
   const [displayName, setDisplayName] = useState('');
   const [activePhoneE164, setActivePhoneE164] = useState('');
 
+  // SMS-first registration. A passkey is enrolled after the account exists.
+  const [otpChallenge, setOtpChallenge] = useState<OtpChallenge | null>(null);
+  const [otpCode, setOtpCode] = useState('');
+  const [pendingAuth, setPendingAuth] = useState<{
+    accessToken: string;
+    user: UserProfile;
+    settings: UserSettings;
+  } | null>(null);
+
   // Existing-account sign-in.
   const [loginMethods, setLoginMethods] = useState<LoginMethods | null>(null);
   const [loginLimitation, setLoginLimitation] = useState<string | null>(null);
@@ -79,6 +97,14 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
 
   const activeCountry = COUNTRY_CODES.find((c) => c.dial === dialCode) ?? COUNTRY_CODES[0];
   const passkeySupported = isWebAuthnSupported();
+  const [, setCooldownTick] = useState(0);
+
+  // Re-render the resend button when its 60-second cooldown elapses.
+  useEffect(() => {
+    if (step !== 'verifyOtp') return;
+    const timer = setInterval(() => setCooldownTick((value) => value + 1), 1000);
+    return () => clearInterval(timer);
+  }, [step]);
 
   const resetErrors = () => {
     setError(null);
@@ -100,18 +126,98 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
     return phoneCheck.e164;
   };
 
-  const handleRegister = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const requestOtp = async (e?: React.FormEvent) => {
+    e?.preventDefault();
     resetErrors();
     const phoneE164 = validateIdentity();
-    if (!phoneE164) return;
-    if (!passkeySupported) {
-      setError(
-        'This browser does not support WebAuthn passkeys. Registration requires a device credential (Touch ID, Windows Hello, Android fingerprint/PIN, or a security key). Ask the user to open Messenger Pro in a passkey-capable browser.'
-      );
+    if (!phoneE164) return null;
+
+    setLoading(true);
+    try {
+      const res = await apiFetch<{
+        otpId: string;
+        phoneE164: string;
+        maskedPhone: string;
+        expiresAt: string;
+        resendAvailableAt: string;
+        deliveredVia: string;
+      }>('/api/auth/otp/request', {
+        method: 'POST',
+        body: JSON.stringify({ dialCode, nationalNumber, displayName: displayName.trim() }),
+      });
+      setOtpChallenge({
+        otpId: res.otpId,
+        phoneE164: res.phoneE164,
+        maskedPhone: res.maskedPhone,
+        expiresAt: res.expiresAt,
+        resendAvailableAt: res.resendAvailableAt,
+        deliveredVia: res.deliveredVia,
+      });
+      setOtpCode('');
+      setActivePhoneE164(phoneE164);
+      setStep('verifyOtp');
+      setNotice(`We sent a six-digit code to ${res.maskedPhone} via ${res.deliveredVia}. It expires in five minutes.`);
+      return res;
+    } catch (err) {
+      setError((err as Error).message);
+      return null;
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const verifyOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    resetErrors();
+    if (!otpChallenge) {
+      setError('Request a new SMS code before continuing.');
       return;
     }
+    const normalizedCode = otpCode.replace(/[\s-]/g, '');
+    if (!/^\d{6}$/.test(normalizedCode)) {
+      setError('Enter the six-digit code from your SMS.');
+      return;
+    }
+    setLoading(true);
+    try {
+      const res = await apiFetch<{
+        accessToken: string;
+        user: UserProfile;
+        settings: UserSettings;
+        phoneVerified: boolean;
+        passkeyEnrollmentRequired: boolean;
+      }>('/api/auth/otp/verify', {
+        method: 'POST',
+        body: JSON.stringify({ otpId: otpChallenge.otpId, phoneE164: otpChallenge.phoneE164, code: normalizedCode, ...deviceInfo() }),
+      });
+      setOtpChallenge(null);
+      setOtpCode('');
+      setAccessToken(res.accessToken);
+      if (res.passkeyEnrollmentRequired && passkeySupported) {
+        setPendingAuth(res);
+        setNotice('Phone number verified. Add a passkey now so this device can sign in next time.');
+        setStep('enrollPasskey');
+      } else {
+        if (res.passkeyEnrollmentRequired) {
+          setNotice(
+            'Account created. This browser cannot enroll a passkey; use a passkey-capable browser in Settings → Security later.'
+          );
+        }
+        finishAuthentication(res);
+      }
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  };
 
+  const enrollPasskey = async () => {
+    if (!pendingAuth) {
+      setError('Finish SMS verification before enrolling a passkey.');
+      return;
+    }
+    resetErrors();
     setLoading(true);
     try {
       const options = await apiFetch<{
@@ -121,11 +227,7 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
         rpId?: string;
         user: { id: string; name: string; displayName: string };
         excludeCredentials: string[];
-        phoneVerificationNotice: string;
-      }>('/api/auth/registration/options', {
-        method: 'POST',
-        body: JSON.stringify({ dialCode, nationalNumber, displayName: displayName.trim() }),
-      });
+      }>('/api/auth/webauthn/register-options', { method: 'POST' });
 
       const created = await createBrowserPasskey({
         challenge: options.challenge,
@@ -133,31 +235,36 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
         rpId: options.rp.id || options.rpId,
         userId: options.user.id,
         userName: options.user.name,
-        displayName: options.user.displayName || phoneE164,
+        displayName: options.user.displayName || pendingAuth.user.display_name,
         excludeCredentials: options.excludeCredentials,
       });
 
-      const res = await apiFetch<{ accessToken: string; user: UserProfile; settings: UserSettings; phoneVerificationNotice: string }>(
-        '/api/auth/registration/verify',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            challengeToken: options.challengeToken,
-            credentialId: created.credentialId,
-            attestationObjectB64u: created.attestationObjectB64u,
-            clientDataJsonB64u: created.clientDataJsonB64u,
-            deviceLabel: `${navigator.platform || 'Device'} passkey`,
-            ...deviceInfo(),
-          }),
-        }
-      );
-      setNotice(res.phoneVerificationNotice);
-      finishAuthentication(res);
+      await apiFetch('/api/auth/webauthn/register-verify', {
+        method: 'POST',
+        body: JSON.stringify({
+          challengeToken: options.challengeToken,
+          credentialId: created.credentialId,
+          attestationObjectB64u: created.attestationObjectB64u,
+          clientDataJsonB64u: created.clientDataJsonB64u,
+          deviceLabel: `${navigator.platform || 'Device'} passkey`,
+        }),
+      });
+
+      const auth = pendingAuth;
+      setPendingAuth(null);
+      finishAuthentication(auth);
     } catch (err) {
       setError((err as Error).message);
     } finally {
       setLoading(false);
     }
+  };
+
+  const skipPasskeyEnrollment = () => {
+    if (!pendingAuth) return;
+    const auth = pendingAuth;
+    setPendingAuth(null);
+    finishAuthentication(auth);
   };
 
   const beginLogin = async (purpose: 'login' | 'recovery' = 'login') => {
@@ -387,7 +494,7 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
           />
         </div>
         <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-          Used as your account identifier and for privacy-hashed contact discovery. No SMS is sent.
+          Used for SMS-verified registration, sign-in lookup, and privacy-hashed contact discovery. Eswatini (+268) numbers are supported.
         </p>
       </div>
     </>
@@ -409,7 +516,7 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
         </button>
 
         <div className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-400">
-          <span className="whitespace-nowrap shrink-0">Internet-Only · Zero SMS Fees</span>
+          <span className="whitespace-nowrap shrink-0">SMS-Verified Registration</span>
           <span className="whitespace-nowrap shrink-0">Passkeys + Trusted Devices</span>
           <span className="whitespace-nowrap shrink-0">Privacy-Hashed Contacts</span>
         </div>
@@ -450,15 +557,15 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
                   Private messaging, calling, and communities over Wi‑Fi and mobile data.
                 </h1>
                 <p className="mt-4 text-slate-600 dark:text-slate-400 text-base leading-relaxed">
-                  Register with your international phone number and a device passkey. Your phone number is an account identifier—not a
-                  telecom credential—so it stays marked <span className="font-semibold">unverified</span> unless a real carrier check is
-                  ever performed. No SMS, no carrier lookup, and no phone-call verification.
+                  Register with your international phone number and a one-time SMS code, then enroll a device passkey for faster sign-in.
+                  A provider-accepted code marks the number <span className="font-semibold">verified by SMS</span>; sign-in still requires a
+                  passkey or an approved trusted device.
                 </p>
 
                 <div className="mt-6 grid grid-cols-1 sm:grid-cols-3 gap-4 border-t border-slate-100 dark:border-slate-800 pt-6">
                   <div>
-                    <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">Device Passkey</div>
-                    <div className="text-xs text-slate-500 dark:text-slate-400 mt-1">Touch ID, Hello, fingerprint</div>
+                    <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">SMS Code</div>
+                    <div className="text-xs text-slate-500 dark:text-slate-400 mt-1">Six digits, five-minute expiry</div>
                   </div>
                   <div>
                     <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">Trusted Device</div>
@@ -488,7 +595,7 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
                     className="min-h-[48px] px-5 py-3 bg-blue-600 hover:bg-blue-700 text-white font-semibold rounded-xl flex items-center justify-center gap-2 transition-colors text-sm"
                   >
                     <UserPlus className="w-4 h-4" />
-                    <span>Create with Passkey</span>
+                    <span>Create with SMS Code</span>
                     <ArrowRight className="w-4 h-4" />
                   </button>
                   <button
@@ -507,8 +614,8 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
                 <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 text-[11px] text-amber-800 dark:text-amber-200 flex gap-2">
                   <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
                   <span>
-                    Phone ownership is not proven by typing a number. There is no SMS/OTP fallback. Recovery is limited to a registered
-                    passkey or approval from an already signed-in trusted device.
+                    A code is sent only when a real SMS provider is configured; no test code or hardcoded shortcut exists. SMS verifies new
+                    accounts, but sign-in and recovery still require a passkey or an already signed-in trusted device.
                   </span>
                 </div>
               </div>
@@ -524,10 +631,10 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
               <div className="absolute inset-0 bg-gradient-to-t from-slate-950/90 via-slate-950/35 to-transparent flex flex-col justify-end p-8">
                 <p className="text-xs font-mono text-blue-300 tabular-nums">Safety Number · 48291 90314 77102 33910 81204 55198</p>
                 <h2 className="font-display text-xl font-semibold text-white mt-2">
-                  Passkey-first identity without telecom dependence
+                  SMS-verified registration, passkey-protected access
                 </h2>
                 <p className="text-sm text-slate-300 mt-1">
-                  WebAuthn device credentials, trusted-device approvals, privacy-hashed address book matching, and optional App Lock.
+                  Provider-backed SMS codes for new accounts, WebAuthn device credentials, trusted-device approvals, and optional App Lock.
                 </p>
               </div>
             </div>
@@ -547,12 +654,11 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
               <ArrowLeft className="w-3.5 h-3.5" /> Back
             </button>
             <div className="flex items-center gap-3 mb-2">
-              <Fingerprint className="w-5 h-5 text-blue-600" />
-              <h1 className="font-display text-2xl font-bold">Create with a Passkey</h1>
+              <Phone className="w-5 h-5 text-blue-600" />
+              <h1 className="font-display text-2xl font-bold">Create with SMS Code</h1>
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400 mb-5">
-              No username, password, SMS, or SIM check. Your device creates a passkey; your phone number is stored as an unverified account
-              identifier.
+              Confirm your international number with a real six-digit SMS code. Then enroll a passkey for fast, phishing-resistant sign-in.
             </p>
 
             {error && (
@@ -560,13 +666,7 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
                 {error}
               </div>
             )}
-            {!passkeySupported && (
-              <div role="alert" className="mb-4 p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 text-xs text-amber-800 dark:text-amber-200">
-                This browser does not expose WebAuthn passkeys. A passkey-capable browser is required for first-time registration.
-              </div>
-            )}
-
-            <form onSubmit={handleRegister} className="space-y-4">
+            <form onSubmit={requestOtp} className="space-y-4">
               {PhoneFields}
               <div>
                 <label htmlFor="reg-name" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
@@ -585,20 +685,164 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
               <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-400 flex gap-2">
                 <ShieldCheck className="w-4 h-4 shrink-0 text-blue-600 mt-0.5" />
                 <span>
-                  The passkey stays on this device. The server stores only the public key. App Lock (PIN or pattern) is optional and off by
-                  default after registration.
+                  The code is generated and hashed server-side and expires in five minutes. No code is shown in the browser or API response.
+                  App Lock (PIN or pattern) is optional and off by default.
                 </span>
               </div>
 
               <button
                 type="submit"
-                disabled={loading || !passkeySupported}
+                disabled={loading}
+                className="w-full min-h-[48px] bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-semibold rounded-xl flex items-center justify-center gap-2 text-sm"
+              >
+                {loading ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Phone className="w-4 h-4" />}
+                <span>{loading ? 'Sending code…' : 'Send SMS Code'}</span>
+              </button>
+            </form>
+          </div>
+        )}
+
+        {step === 'verifyOtp' && otpChallenge && (
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-8">
+            <button
+              type="button"
+              onClick={() => {
+                resetErrors();
+                setOtpChallenge(null);
+                setOtpCode('');
+                setStep('register');
+              }}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 hover:text-slate-900 dark:hover:text-white mb-5"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" /> Back
+            </button>
+            <div className="flex items-center gap-3 mb-2">
+              <ShieldCheck className="w-5 h-5 text-blue-600" />
+              <h1 className="font-display text-2xl font-bold">Verify SMS Code</h1>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mb-5">
+              Enter the six-digit code sent to <span className="font-mono font-semibold">{otpChallenge.maskedPhone}</span>. It expires at{' '}
+              {new Date(otpChallenge.expiresAt).toLocaleTimeString()}.
+            </p>
+
+            {notice && (
+              <div className="mb-4 p-3 rounded-lg bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900 text-xs text-blue-700 dark:text-blue-300">
+                {notice}
+              </div>
+            )}
+            {error && (
+              <div role="alert" className="mb-4 p-3 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300">
+                {error}
+              </div>
+            )}
+
+            <form onSubmit={verifyOtp} className="space-y-4">
+              <div>
+                <label htmlFor="otp-code" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Six-digit code
+                </label>
+                <input
+                  id="otp-code"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  value={otpCode}
+                  onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="000000"
+                  className="w-full min-h-[48px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-center text-lg font-mono tracking-[0.4em] tabular-nums"
+                  required
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full min-h-[48px] bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-semibold rounded-xl flex items-center justify-center gap-2 text-sm"
+              >
+                {loading ? <RefreshCw className="w-4 h-4 animate-spin" /> : <ShieldCheck className="w-4 h-4" />}
+                <span>{loading ? 'Verifying…' : 'Verify & Create Account'}</span>
+              </button>
+            </form>
+
+            <div className="mt-5 pt-4 border-t border-slate-100 dark:border-slate-800 text-center space-y-2">
+              <button
+                type="button"
+                onClick={() => void requestOtp()}
+                disabled={loading || Date.parse(otpChallenge.resendAvailableAt) > Date.now()}
+                className="text-xs text-blue-600 hover:underline font-medium disabled:opacity-50 disabled:no-underline"
+              >
+                {(() => {
+                  const waitMs = Date.parse(otpChallenge.resendAvailableAt) - Date.now();
+                  return waitMs > 0 ? `Resend in ${Math.ceil(waitMs / 1000)}s` : 'Resend code';
+                })()}
+              </button>
+              <div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    resetErrors();
+                    setOtpChallenge(null);
+                    setOtpCode('');
+                    setStep('register');
+                  }}
+                  className="text-xs text-slate-500 hover:text-slate-900 dark:hover:text-white hover:underline font-medium"
+                >
+                  Use a different number
+                </button>
+              </div>
+              {!passkeySupported && (
+                <p className="mt-2 text-[11px] text-amber-700 dark:text-amber-300">
+                  Passkeys are unavailable here; you can still create the account and enroll a passkey later from a supported browser.
+                </p>
+              )}
+            </div>
+          </div>
+        )}
+
+        {step === 'enrollPasskey' && pendingAuth && (
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-8">
+            <div className="flex items-center gap-3 mb-2">
+              <Fingerprint className="w-5 h-5 text-blue-600" />
+              <h1 className="font-display text-2xl font-bold">Add a Passkey</h1>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mb-5">
+              Your phone number is verified. Add a device passkey now so you can sign in with Touch ID, Windows Hello, Android
+              fingerprint/PIN, or a security key. You can enroll more passkeys later in Settings → Security.
+            </p>
+
+            {notice && (
+              <div className="mb-4 p-3 rounded-lg bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900 text-xs text-blue-700 dark:text-blue-300">
+                {notice}
+              </div>
+            )}
+            {error && (
+              <div role="alert" className="mb-4 p-3 rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300">
+                {error}
+              </div>
+            )}
+
+            <div className="space-y-3">
+              <button
+                type="button"
+                onClick={() => void enrollPasskey()}
+                disabled={loading}
                 className="w-full min-h-[48px] bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-semibold rounded-xl flex items-center justify-center gap-2 text-sm"
               >
                 {loading ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Fingerprint className="w-4 h-4" />}
-                <span>{loading ? 'Creating passkey…' : 'Create Account with Passkey'}</span>
+                <span>{loading ? 'Creating passkey…' : 'Enroll Passkey on This Device'}</span>
               </button>
-            </form>
+              <button
+                type="button"
+                onClick={skipPasskeyEnrollment}
+                disabled={loading}
+                className="w-full min-h-[44px] border border-slate-200 dark:border-slate-700 text-xs font-semibold rounded-xl disabled:opacity-50"
+              >
+                Skip for now — enroll later in Settings → Security
+              </button>
+            </div>
+
+            <p className="mt-4 text-[11px] text-amber-700 dark:text-amber-300">
+              Without a passkey, future sign-in depends on this device's active session or approval from an already trusted device.
+            </p>
           </div>
         )}
 
@@ -670,8 +914,8 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
                   <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 text-[11px] text-amber-800 dark:text-amber-200 flex gap-2">
                     <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
                     <span>
-                      This account has no registered passkey and no trusted device is signed in. There is no SMS or password fallback.
-                      Recovery is limited to a passkey or trusted device you already control.
+                      This account has no registered passkey and no trusted device is signed in. SMS codes are only used to create accounts;
+                      recovery is limited to a passkey or trusted device you already control.
                     </span>
                   </div>
                 )}
@@ -701,7 +945,7 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
                   }}
                   className="text-xs text-slate-500 hover:text-slate-900 dark:hover:text-white"
                 >
-                  New here? Create an account with a passkey
+                  New here? Create an account with an SMS code
                 </button>
               </div>
             </div>
@@ -725,8 +969,8 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
               <h1 className="font-display text-2xl font-bold">Recover Access</h1>
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400 mb-5">
-              Recovery uses only a previously registered passkey or an already signed-in trusted device. We will not invent a phone
-              verification step.
+              Recovery uses only a previously registered passkey or an already signed-in trusted device. SMS is used to create new accounts,
+              not to bypass sign-in controls.
             </p>
 
             {error && (
@@ -781,8 +1025,8 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
                 )}
                 {!recoveryMethods.passkey && !recoveryMethods.trustedDevice && (
                   <p className="text-[11px] text-red-600 dark:text-red-400 text-center">
-                    No passkey or trusted device is available for this account. Because no SMS/telecom proof exists, access cannot be
-                    recovered without one.
+                    No passkey or trusted device is available for this account. SMS registration does not replace those sign-in controls, so
+                    access cannot be recovered without one.
                   </p>
                 )}
               </div>
@@ -847,8 +1091,8 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
       </main>
 
       <footer className="px-4 py-4 text-center text-[11px] text-slate-500 dark:text-slate-400">
-        Optional App Lock is off by default. Phone numbers are unverified identifiers; no SMS, carrier lookup, or telecom verification is
-        performed.
+        Optional App Lock is off by default. New accounts are verified by SMS; sign-in still requires a passkey or an approved trusted
+        device, never a password, carrier lookup, or SMS fallback.
       </footer>
     </div>
   );

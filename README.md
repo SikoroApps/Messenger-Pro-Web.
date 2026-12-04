@@ -1,10 +1,11 @@
 # Messenger Pro
 
-Production internet-only communication platform with phone-number identity, WebAuthn passkey registration/sign-in, single-use trusted-device approval for existing accounts, privacy-hashed contact discovery, real-time messaging, voice/video calling signaling, communities, status stories, social feed, productivity tools, server-side Gemini AI assistance, and a live 1,000-feature verification registry (`MP-0001`–`MP-1000`). Phone numbers are account identifiers and remain **unverified** unless a real carrier integration is added; no SMS, password, SIM, or telecom check is used.
+Production internet-only communication platform with SMS-verified phone registration, WebAuthn passkey enrollment/sign-in, single-use trusted-device approval for existing accounts, privacy-hashed contact discovery, real-time messaging, voice/video calling signaling, communities, status stories, social feed, productivity tools, server-side Gemini AI assistance, and a live 1,000-feature verification registry (`MP-0001`–`MP-1000`). New accounts confirm a real six-digit SMS code through a server-only provider; sign-in still requires a passkey or trusted device. No password, fake code, SIM, or telecom lookup is used.
 
 ## Architecture
-- **Full-Stack Web Platform**: React 19 + Tailwind CSS v4 + Express + WebSocket (`ws` on `/ws`) + SQLite WAL (`better-sqlite3`) + `@google/genai`.
-- **Supabase Infrastructure Package**: `supabase/migrations/202611290001_initial_schema.sql`, `supabase/policies/rls_policies.sql`, `supabase/functions/otp-dispatch/index.ts`.
+- **Full-Stack Web Platform**: React 19 + Tailwind CSS v4 + Express + WebSocket (`ws` on `/ws`) + `@google/genai`.
+- **Durable persistence**: Supabase PostgreSQL is the system of record. SQLite (`better-sqlite3`) remains an in-process cache so the existing synchronous data-access and authentication code keeps working; on boot it is restored from Supabase, and mutating requests are acknowledged only after their changed rows are flushed. Attachment bytes use a private Supabase Storage bucket.
+- **Supabase Infrastructure Package**: `supabase/migrations/202612040010_mp_durable_persistence.sql` (namespaced `mp_*` tables), `supabase/migrations/202612040011_mp_durable_rls.sql` (RLS lockdown), `supabase/migrations/202612040012_mp_sms_otp_registration.sql` (additive OTP fields), `supabase/functions/otp-dispatch/index.ts` (legacy bridge retired, always 410).
 - **Android Native Source**: `android/` (Jetpack Compose, `minSdk = 26` for Android 8.0+, `abiFilters("armeabi-v7a", "arm64-v8a")` ABI splits) + `.github/workflows/android-release.yml`.
 
 ## Local Setup & Scripts
@@ -18,29 +19,54 @@ npm run build   # Builds production frontend bundle
 
 ## Environment Variables (`.env.example`)
 - `GEMINI_API_KEY`: Enables server-side AI Assistant, smart replies, summarization, translation, and task extraction.
-- `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`: Optional Supabase cloud deployment targets.
-- `SESSION_SECRET`: Server-side HMAC token signing secret.
+- `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`: The existing Supabase project. `SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY` make PostgreSQL the durable store; the service-role key must remain server-only.
+- `SESSION_SECRET`: Server-side HMAC token signing secret. Also used for OTP hashes unless `OTP_HASH_SECRET` is set.
+- `SMS_PROVIDER`, `SMS_PROVIDER_URL`, `SMS_PROVIDER_API_KEY`, `SMS_PROVIDER_SENDER`, `OTP_HASH_SECRET`: Server-only real SMS registration provider. Set `SMS_PROVIDER=generic` and point `SMS_PROVIDER_URL` at an HTTPS JSON endpoint that accepts `{ to, message, sender, purpose }` with a bearer/API-key header. The code is generated and HMAC-hashed on the server and is never returned by the API. Until configured, `/api/auth/otp/request` returns JSON 503 and no code is generated.
 - `APP_URL`: Exact public HTTPS origin (for example `https://messenger-pro.onrender.com`). Required in production for passkey RP ID / origin validation unless the platform provides `RENDER_EXTERNAL_URL` (Render does).
 - `WEBAUTHN_RP_ID`, `WEBAUTHN_ORIGINS`: Optional explicit WebAuthn relying-party ID and comma-separated extra origins. Wildcards are rejected.
-- `DATA_DIR`: Directory for `messenger.db`, its WAL files, and `uploads/`. Defaults to `./data`.
+- `DATA_DIR`: Ephemeral local SQLite cache directory. Defaults to `./data`. On Render Free it is rebuilt from Supabase on every boot; it is **not** durable storage.
+- `SEED_DEMO_DATA`: Set to `true` only for local/demo environments. Production with Supabase persistence starts without seeded accounts.
 
-## Render Deployment & Persistent SQLite
-Render's default container filesystem is **ephemeral**: a deploy or restart wipes it. To keep accounts, sessions, and uploads, attach a persistent disk and point `DATA_DIR` at it. This repository includes a `render.yaml` blueprint with the following, but the service is **not claimed to be deployed** until a deployment is actually observed:
+## Render Free + Supabase Persistence
+Render Free does not provide a persistent disk. This repository therefore does **not** require one:
 
-- Disk: name `messenger-data`, mount path `/var/data`, size 1 GB.
-- Environment: `DATA_DIR=/var/data`, `NODE_ENV=production`, generated `SESSION_SECRET`, and `APP_URL` set to the exact public HTTPS URL.
-- Health check path: `/api/diagnostics/health`.
+- `render.yaml` uses `plan: free`, has no `disk:` block, and no `DATA_DIR=/var/data`.
+- Supabase PostgreSQL is the durable copy of accounts, sessions, WebAuthn credentials, device approvals, messages, contacts, settings, and every other application table.
+- Attachment bytes are stored in the private `mp-attachments` Supabase Storage bucket.
+- SQLite under `DATA_DIR` is only an ephemeral cache. It is hydrated from Supabase before the server starts accepting requests, and each mutating request is acknowledged only after its changed rows are flushed.
 
-Manual Render setup if not using the blueprint:
-1. Create a Web Service from this repo (Node runtime, build `npm ci && npm run build`, start `npm start`).
-2. Add a persistent disk mounted at `/var/data`.
-3. Set `DATA_DIR=/var/data`, `APP_URL=https://<service>.onrender.com`, and `SESSION_SECRET=<long-random-value>`.
-4. Deploy, then confirm `GET /api/diagnostics/health` reports `storage.dataDirConfigured: true`, the expected `storage.dataDir`, `storage.writable: true`, the expected `commit`, and `webauthn.rpId` matching the public host.
-5. Restart the service and confirm the same `userCount` and a still-valid session, proving the database survived.
+### One-time Supabase setup (required)
+1. In the existing Supabase project's SQL editor, run `supabase/migrations/202612040010_mp_durable_persistence.sql`.
+2. Run `supabase/migrations/202612040011_mp_durable_rls.sql`. This enables RLS on every `mp_*` table, revokes `anon`/`authenticated`, and grants only `service_role`. No permissive policies are created, so direct browser access is denied.
+3. Run `supabase/migrations/202612040012_mp_sms_otp_registration.sql`. It only adds OTP columns/indexes and is safe if 0010 already included them.
+   Do not run the older `202611290001_initial_schema.sql` against the existing project: it targets a different, legacy schema that no longer matches the live database. The three `mp_*` migrations above are additive and safe to re-run.
+4. Keep the existing `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `SUPABASE_SERVICE_ROLE_KEY` values configured on Render (server-side environment only).
+5. Configure the server-only SMS variables listed above, then deploy/restart. Confirm `GET /api/diagnostics/health` reports `persistence.schemaReady: true`, `persistence.hydrated: true`, `persistence.durable: true`, `integrations.smsRegistrationConfigured: true`, and `integrations.supabaseDurableStorage: true`.
+6. Register with a real phone number (including `+268`), restart the service (or trigger a redeploy), and confirm the account and session still exist. This is the only proof of durable production persistence.
 
-If the disk or `DATA_DIR` is missing, the app still runs but SQLite persistence is explicitly **not** durable across deploys.
+Until those migrations are applied, the server stays available on the ephemeral cache but health reports `status: "degraded"` and `persistence.durable: false`; it does not claim the data is safe. Existing production data can be copied with the additive, dry-run-first migration script:
+
+```bash
+SUPABASE_URL=... SUPABASE_SERVICE_ROLE_KEY=... \
+  node scripts/migrate-sqlite-to-supabase.mjs --db /path/to/messenger.db
+# review the count/hash report, then:
+SUPABASE_URL=... SUPABASE_SERVICE_ROLE_KEY=... \
+  node scripts/migrate-sqlite-to-supabase.mjs --db /path/to/messenger.db --apply --report migration-report.json
+```
+
+The script only inserts missing rows by default, never deletes, and refuses to overwrite existing users unless `--update-existing` is passed explicitly. It migrates database rows only; existing local attachment files are not uploaded to Supabase Storage. New uploads go directly to the private bucket, so copy any pre-existing production attachment files into that bucket manually before decommissioning the old disk.
+
+The currently deployed Render service reports three accounts (Elena Vance, Marcus Chen, Priya Patel) which are the repository's seeded demo accounts; there is no passkey or real-user evidence for them. `SEED_DEMO_DATA` is therefore not enabled in production, and a fresh Supabase-backed deployment starts without those demo rows.
+
+### Real SMS registration contract
+- `POST /api/auth/otp/request` validates E.164 numbers (including `+268` / Eswatini), rejects existing accounts, generates a cryptographically random six-digit code, and sends it through the configured provider. It returns only an `otpId`, masked phone, expiry, resend time, and provider name. It never returns the code or a hash.
+- `POST /api/auth/otp/verify` verifies the keyed HMAC hash with a constant-time comparison, enforces a five-minute expiry, five attempts, and single use, then creates an active account with `phone_verified = true`, `phone_verification_status = 'verified'`, and `phone_verification_method = 'sms'`. A signed-in session is issued; passkey enrollment follows from Settings → Security.
+- Provider outages, missing configuration, invalid phones/codes, resend cooldowns, and rate limits all return JSON with explicit status codes. There is no preview code, hardcoded OTP, or HTML fallback for `/api/*`. Unknown API paths return JSON 404.
+- The provider adapter reports acceptance by the gateway, not a final carrier delivery receipt. Confirm real `+268` delivery with the provider before claiming it works in a given country.
 
 ## Honest Implementation & Verification Disclosure
-- **Verified in runtime**: Phone + passkey registration, phone lookup plus passkey sign-in, single-use trusted-device approval (5-minute expiry, authenticated approver bound to the account), session & refresh token rotation, privacy-preserving SHA-256 contact matching with discoverability privacy toggles, two-account real-time WebSocket messaging, read/delivered receipts, reactions/editing/deletion, file upload with signed download URLs, groups & communities, status & social feed, tasks/notes/events, optional App Lock (PIN or 3x3 pattern, off by default), backups, diagnostics, and 1,000-feature registry tracking.
-- **Recovery limitation**: Recovery is limited to a passkey already registered to the account or approval from an already signed-in trusted device. There is no SMS/OTP/password/carrier fallback, so support cannot prove ownership of an unverified phone number. Existing accounts should enroll a passkey from Settings → Security while they still have an active trusted session.
-- **Limitation & external dependencies**: Zero paid SMS/verification gateways are required. Phone numbers are stored as unverified identifiers and cannot be treated as proven SIM ownership without an explicit telecom integration. Android APK compilation/signing requires Android SDK/Gradle locally or via `.github/workflows/android-release.yml`.
+- **Verified in runtime**: Phone + passkey registration and passkey sign-in, single-use trusted-device approval (5-minute expiry, authenticated approver bound to the account), session & refresh token rotation, privacy-preserving SHA-256 contact matching with discoverability privacy toggles, two-account real-time WebSocket messaging, read/delivered receipts, reactions/editing/deletion, file upload with signed download URLs, groups & communities, status & social feed, tasks/notes/events, optional App Lock (PIN or 3x3 pattern, off by default), backups, diagnostics, and 1,000-feature registry tracking. The SMS registration path (provider acceptance, cooldown, attempt limits, replay rejection, provider outage) is exercised end-to-end with a local fake gateway in `scripts/persistence-smoke.mjs`; real carrier delivery to `+268` requires configured provider credentials and is not claimed here.
+- **Durable persistence verification status**: the persistence adapter is covered by a Linux CI smoke test (`scripts/persistence-smoke.mjs`) that performs a real passkey registration plus a real SMS-code registration against a local fake gateway, then restarts the app with a brand-new empty `DATA_DIR` and proves both accounts, the passkey and the sessions are restored from the durable store. The real production Render service is **not** claimed to be durable until its health endpoint reports `persistence.durable: true` against the real Supabase project and a live restart preserves the account.
+- **Deployment status**: the three `mp_*` migrations and the SMS provider variables must be applied/configured in the existing Supabase/Render projects before the live service can use them. No live migration or provider credential was available while making these changes, so production remains fail-closed/local-only until that setup is completed.
+- **Recovery limitation**: SMS is used only for new-account registration. Recovery remains limited to a passkey already registered to the account or approval from an already signed-in trusted device; there is no password/carrier fallback. Existing accounts should enroll a passkey from Settings → Security while they still have an active trusted session.
+- **Limitation & external dependencies**: Real SMS delivery depends on the configured provider and its Eswatini/`+268` support. Without configured credentials the registration endpoints fail closed; no code is invented. Android APK compilation/signing requires Android SDK/Gradle locally or via `.github/workflows/android-release.yml`.

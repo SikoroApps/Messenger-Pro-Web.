@@ -1183,7 +1183,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div className="p-5 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-2 text-sm">
                 <div className="font-semibold">Messenger Pro v{versionInfo?.currentVersion || '1.0.0'}</div>
                 <p className="text-slate-600 dark:text-slate-400">
-                  Internet-only phone identity with WebAuthn passkeys, single-use trusted-device approvals, optional PIN/pattern App Lock, privacy-hashed contact discovery, WebSocket synchronization, and 1,000 tracked platform capabilities (MP-0001–MP-1000). No SMS, carrier, password, or SIM verification is used.
+                  Internet-only messaging with SMS-verified registration, WebAuthn passkeys, single-use trusted-device approvals, optional PIN/pattern App Lock, privacy-hashed contact discovery, WebSocket synchronization, and 1,000 tracked platform capabilities (MP-0001–MP-1000). SMS is used only when creating a new account; sign-in still requires a passkey or trusted device.
                 </p>
                 <p className="text-xs font-mono text-slate-500">
                   Support &amp; Security Incident Desk: Inspect live diagnostics and the 1,000-Feature Registry in the Admin &amp; Governance tab.

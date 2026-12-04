@@ -41,3 +41,6 @@ jobs:
 
       - name: End-to-end auth, trusted-device, App Lock, and restart smoke test
         run: node scripts/auth-smoke.mjs
+
+      - name: End-to-end Supabase persistence, fresh-container restart, and outage smoke test
+        run: node scripts/persistence-smoke.mjs
