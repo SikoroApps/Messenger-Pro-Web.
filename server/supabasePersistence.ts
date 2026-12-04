@@ -673,8 +673,7 @@ export function createSupabasePersistence(
       recordError(err, missing ? 'Supabase schema is not ready' : 'Supabase initialisation failed');
       if (missing) {
         logger.warn(
-          'Apply supabase/migrations/202612040010_mp_durable_persistence.sql and ' +
-            'supabase/migrations/202612040011_mp_durable_rls.sql, then restart. ' +
+          'Apply supabase/apply-mp-schema.sql in the existing Supabase project SQL editor (or the three canonical migrations in order), then restart. ' +
             'The server continues with an ephemeral local cache in the meantime.'
         );
       }

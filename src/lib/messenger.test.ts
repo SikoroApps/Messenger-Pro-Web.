@@ -11,6 +11,8 @@ import {
   hashContactPhoneClient,
   extractNormalizedPhonesFromText,
   parseLoginIdentifier,
+  COUNTRY_CODES,
+  countryFlag,
 } from './phone';
 import {
   parseMessageFormatting,
@@ -1330,6 +1332,16 @@ test('Passwordless Supabase sync never writes the generated profiles.username_lo
   assert.match(fn, /profiles\?on_conflict=id/);
   assert.doesNotMatch(fn, /username_lower\s*:/);
   assert.match(fn, /username_lower is GENERATED ALWAYS/);
+});
+
+test('Country selector covers all ISO regions with flags and E.164 calling codes', () => {
+  assert.ok(COUNTRY_CODES.length >= 240, `expected all countries, got ${COUNTRY_CODES.length}`);
+  assert.equal(new Set(COUNTRY_CODES.map((c) => c.iso)).size, COUNTRY_CODES.length);
+  assert.ok(COUNTRY_CODES.every((c) => /^\+\d{1,4}$/.test(c.dial) && c.minDigits > 0 && c.maxDigits >= c.minDigits));
+  const sz = COUNTRY_CODES.find((c) => c.iso === 'SZ');
+  assert.equal(sz?.dial, '+268');
+  assert.equal(countryFlag('SZ'), '🇸🇿');
+  assert.equal(countryFlag('US'), '🇺🇸');
 });
 
 test('Eswatini (+268) phone numbers register and validate like every other country', () => {

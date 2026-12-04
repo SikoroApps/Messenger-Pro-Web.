@@ -16,7 +16,7 @@ import {
   Smartphone,
   UserPlus,
 } from 'lucide-react';
-import { COUNTRY_CODES, validatePhoneNumber } from '../lib/phone';
+import { COUNTRY_CODES, countryFlag, validatePhoneNumber } from '../lib/phone';
 import { apiFetch, setAccessToken } from '../lib/api';
 import { isWebAuthnSupported, createBrowserPasskey, signBrowserPasskeyAssertion } from '../lib/webauthnClient';
 import type { UserProfile, UserSettings } from '../lib/types';
@@ -63,7 +63,9 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
   const [notice, setNotice] = useState<string | null>(null);
 
   // Phone identity (shared by registration, sign-in and recovery).
-  const [dialCode, setDialCode] = useState('+1');
+  const [countryIso, setCountryIso] = useState('US');
+  const activeCountry = COUNTRY_CODES.find((c) => c.iso === countryIso) ?? COUNTRY_CODES[0];
+  const dialCode = activeCountry.dial;
   const [nationalNumber, setNationalNumber] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [activePhoneE164, setActivePhoneE164] = useState('');
@@ -95,7 +97,6 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
   const [approval, setApproval] = useState<ApprovalState | null>(null);
   const [approvalConsuming, setApprovalConsuming] = useState(false);
 
-  const activeCountry = COUNTRY_CODES.find((c) => c.dial === dialCode) ?? COUNTRY_CODES[0];
   const passkeySupported = isWebAuthnSupported();
   const [, setCooldownTick] = useState(0);
 
@@ -463,13 +464,14 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
         </label>
         <select
           id="auth-country"
-          value={dialCode}
-          onChange={(e) => setDialCode(e.target.value)}
+          value={countryIso}
+          onChange={(e) => setCountryIso(e.target.value)}
           className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+          aria-label="Country or region"
         >
           {COUNTRY_CODES.map((c) => (
-            <option key={`${c.iso}-${c.dial}`} value={c.dial}>
-              {c.name} ({c.dial})
+            <option key={c.iso} value={c.iso}>
+              {countryFlag(c.iso)} {c.name} ({c.dial})
             </option>
           ))}
         </select>
@@ -494,7 +496,7 @@ export const AuthFlow: React.FC<AuthFlowProps> = ({ onAuthenticated }) => {
           />
         </div>
         <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
-          Used for SMS-verified registration, sign-in lookup, and privacy-hashed contact discovery. Eswatini (+268) numbers are supported.
+          Used for SMS-verified registration, sign-in lookup, and privacy-hashed contact discovery. All supported countries and territories are available, including Eswatini (+268).
         </p>
       </div>
     </>
