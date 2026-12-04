@@ -1020,6 +1020,7 @@ test('TURN URI parser, RFC-5766 Allocate probe packet, and live UDP TURN handsha
 
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { execFileSync } from 'node:child_process';
 import {
   APPROVAL_TTL_MS,
   PHONE_VERIFICATION_NOTICE,
@@ -1515,6 +1516,51 @@ test('Durable SQL migration creates every mirror table and RLS denies browser ro
   assert.match(rls, /REVOKE ALL ON TABLE public\.%I FROM anon, authenticated/);
   assert.match(rls, /GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public\.%I TO service_role/);
   assert.doesNotMatch(rls, /CREATE\s+POLICY|USING\s*\(\s*true\s*\)/i);
+});
+
+test('Combined Supabase apply script is ordered, repeatable, and generated from the migrations', () => {
+  // The generator is the single source of truth for the combined script, so a
+  // stale bundle fails CI instead of being pasted into production by mistake.
+  execFileSync(process.execPath, ['scripts/build-supabase-bundle.mjs', '--check'], {
+    cwd: process.cwd(),
+    stdio: 'pipe',
+  });
+
+  const bundle = repoFile('supabase/apply-mp-schema.sql');
+  const sqlOnly = bundle
+    .split('\n')
+    .map((line) => line.replace(/--.*$/, ''))
+    .join('\n');
+
+  assert.equal((bundle.match(/^BEGIN;$/gm) || []).length, 1, 'bundle must have one transaction');
+  assert.equal((bundle.match(/^COMMIT;$/gm) || []).length, 1, 'bundle must commit once');
+  assert.ok(bundle.indexOf('BEGIN;') < bundle.indexOf('CREATE TABLE'), 'BEGIN must precede DDL');
+  assert.ok(bundle.lastIndexOf('COMMIT;') > bundle.lastIndexOf('ENABLE ROW LEVEL SECURITY'));
+
+  const tablePhase = bundle.indexOf('PHASE 1/3');
+  const otpPhase = bundle.indexOf('PHASE 2/3');
+  const rlsPhase = bundle.indexOf('PHASE 3/3');
+  assert.ok(tablePhase > 0 && otpPhase > tablePhase && rlsPhase > otpPhase, 'phases are out of order');
+
+  for (const table of APP_TABLES) {
+    assert.match(
+      bundle,
+      new RegExp(`CREATE TABLE IF NOT EXISTS public\\.mp_${table.name}\\b`),
+      `bundle is missing mp_${table.name}`
+    );
+    assert.ok(bundle.includes(`'mp_${table.name}'`), `bundle RLS is missing mp_${table.name}`);
+  }
+
+  for (const column of ['gateway_message_id', 'purpose', 'resend_available_at', 'consumed_at', 'request_ip', 'display_name']) {
+    assert.match(bundle, new RegExp(`ADD COLUMN IF NOT EXISTS ${column}\\b`));
+  }
+
+  assert.match(bundle, /CREATE EXTENSION IF NOT EXISTS "pgcrypto"/);
+  assert.match(bundle, /INSERT INTO storage\.buckets/);
+  assert.match(bundle, /ENABLE ROW LEVEL SECURITY/);
+  assert.match(bundle, /REVOKE ALL ON TABLE public\.%I FROM anon, authenticated/);
+  assert.doesNotMatch(sqlOnly, /\bDROP\s+(TABLE|COLUMN)\b|\bTRUNCATE\b|\bDELETE\s+FROM\b/i);
+  assert.doesNotMatch(sqlOnly, /CREATE TABLE IF NOT EXISTS (public\.)?profiles\b/);
 });
 
 test('Postgres mirror columns exactly match the SQLite application schema', () => {

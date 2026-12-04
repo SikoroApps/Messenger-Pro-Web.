@@ -33,6 +33,9 @@ jobs:
       - name: Unit tests
         run: npm test
 
+      - name: Check generated Supabase apply script is current
+        run: npm run check:supabase-sql
+
       - name: TypeScript check
         run: npx tsc --noEmit
 

@@ -5,7 +5,7 @@ Production internet-only communication platform with SMS-verified phone registra
 ## Architecture
 - **Full-Stack Web Platform**: React 19 + Tailwind CSS v4 + Express + WebSocket (`ws` on `/ws`) + `@google/genai`.
 - **Durable persistence**: Supabase PostgreSQL is the system of record. SQLite (`better-sqlite3`) remains an in-process cache so the existing synchronous data-access and authentication code keeps working; on boot it is restored from Supabase, and mutating requests are acknowledged only after their changed rows are flushed. Attachment bytes use a private Supabase Storage bucket.
-- **Supabase Infrastructure Package**: `supabase/migrations/202612040010_mp_durable_persistence.sql` (namespaced `mp_*` tables), `supabase/migrations/202612040011_mp_durable_rls.sql` (RLS lockdown), `supabase/migrations/202612040012_mp_sms_otp_registration.sql` (additive OTP fields), `supabase/functions/otp-dispatch/index.ts` (legacy bridge retired, always 410).
+- **Supabase Infrastructure Package**: `supabase/apply-mp-schema.sql` (single ordered, idempotent apply script for the existing project), `supabase/migrations/202612040010_mp_durable_persistence.sql` (namespaced `mp_*` tables), `supabase/migrations/202612040011_mp_durable_rls.sql` (RLS lockdown), `supabase/migrations/202612040012_mp_sms_otp_registration.sql` (additive OTP fields), `supabase/functions/otp-dispatch/index.ts` (legacy bridge retired, always 410).
 - **Android Native Source**: `android/` (Jetpack Compose, `minSdk = 26` for Android 8.0+, `abiFilters("armeabi-v7a", "arm64-v8a")` ABI splits) + `.github/workflows/android-release.yml`.
 
 ## Local Setup & Scripts
@@ -36,10 +36,16 @@ Render Free does not provide a persistent disk. This repository therefore does *
 - SQLite under `DATA_DIR` is only an ephemeral cache. It is hydrated from Supabase before the server starts accepting requests, and each mutating request is acknowledged only after its changed rows are flushed.
 
 ### One-time Supabase setup (required)
-1. In the existing Supabase project's SQL editor, run `supabase/migrations/202612040010_mp_durable_persistence.sql`.
-2. Run `supabase/migrations/202612040011_mp_durable_rls.sql`. This enables RLS on every `mp_*` table, revokes `anon`/`authenticated`, and grants only `service_role`. No permissive policies are created, so direct browser access is denied.
-3. Run `supabase/migrations/202612040012_mp_sms_otp_registration.sql`. It only adds OTP columns/indexes and is safe if 0010 already included them.
+**Recommended:** open the existing Supabase project's SQL editor and run the single generated script `supabase/apply-mp-schema.sql` once. It is one transaction, ordered as schema → OTP columns → RLS lockdown, additive/repeatable, and never drops or deletes application data. Generate/check it locally with `npm run build:supabase-sql` / `npm run check:supabase-sql`.
+
+The script is generated from the three canonical migrations, which can also be applied in this order if preferred:
+1. `supabase/migrations/202612040010_mp_durable_persistence.sql` creates every `public.mp_*` table, index, and the private `mp-attachments` bucket guard.
+2. `supabase/migrations/202612040012_mp_sms_otp_registration.sql` adds the OTP columns/index; it is idempotent even though 0010 already includes them.
+3. `supabase/migrations/202612040011_mp_durable_rls.sql` enables RLS on every `mp_*` table, revokes `anon`/`authenticated`, and grants only `service_role`. No permissive policies are created, so direct browser access is denied.
    Do not run the older `202611290001_initial_schema.sql` against the existing project: it targets a different, legacy schema that no longer matches the live database. The three `mp_*` migrations above are additive and safe to re-run.
+
+**Why health says a table is missing:** the server probes every `mp_*` table in parallel and reports whichever probe rejects first. The name changes between retries (observed `mp_users`, `mp_sessions`, `mp_otp_challenges`, `mp_device_approvals`, `mp_push_subscriptions`). That means the whole `mp_*` namespace is absent, not that one specific table is broken. Migration 0010 is a single transaction, so a successful apply creates all tables and a failed apply rolls all of them back.
+
 4. Keep the existing `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `SUPABASE_SERVICE_ROLE_KEY` values configured on Render (server-side environment only).
 5. Configure the server-only SMS variables listed above, then deploy/restart. Confirm `GET /api/diagnostics/health` reports `persistence.schemaReady: true`, `persistence.hydrated: true`, `persistence.durable: true`, `integrations.smsRegistrationConfigured: true`, and `integrations.supabaseDurableStorage: true`.
 6. Register with a real phone number (including `+268`), restart the service (or trigger a redeploy), and confirm the account and session still exist. This is the only proof of durable production persistence.
